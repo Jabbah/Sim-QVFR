@@ -875,8 +875,185 @@ The workflow:
   - the box swims or doubles: the eyes' boxes aren't converged (the core does this when you report the views it gives);
   - one eye wrong or swapped: the eye index of the pass;
   - flicker: a resource shared between the focus view and the eye, written by one and read by the other.
+  - frame generation: the generated frames wobble, smear or double: section 11.
 
-## 11. When working on this as an agent
+## 11. Frame generation: common bugs and fixes
+
+Bugs we hit while bringing Sim-QVFR's frame generation to our own games (Le Mans Ultimate, ACC, AC EVO, ATS/ETS2),
+so you can skip them. Each one lists what the player sees, the log line or debug tint that shows it, the cause, the
+fix, and the field of the frame generation interface it touches (section 5's "Frame generation" row; `mod_api.h`'s
+`SqvfrFramegenCaps` and `SqvfrFramegenView` have every field in full). Some fixes are in the core, not in a mod: they
+are here so you know the symptom isn't yours to chase. We add to this list as we find more.
+
+### Your tools
+
+Put these under `[experiment]` in `sim-qvfr.ini` beside the launcher:
+
+| Key | What it does |
+| --- | --- |
+| `framegen_debug=1` | Tints generated frames by what the warp did with each pixel (the table below). |
+| `framegen_debug=2` | Shows the push itself as colour (red across, green up and down). |
+| `framegen_capture=1` | **Ctrl+Alt+F** saves the generated eyes and the real frame beside them, plus the log's numbers. |
+| `framegen_automatic=0` | Fixed 2x: every other frame generated. Use it while you debug; Automatic switches on its own. |
+
+| Tint (`framegen_debug=1`) | Meaning |
+| --- | --- |
+| green | moved along your vectors (normal) |
+| red | suppressed: the warp couldn't settle on a source, so the real frame's pixel is shown (looks doubled) |
+| cyan | held by the colour check: the source didn't match the real frame, so the real frame's pixel is kept |
+| magenta | an edge: two surfaces in one vector texel, each moved with its own push |
+| blue | a gap behind a moving object, filled from the background (the forward splat) |
+| yellow | held as reactive (particles) or as the game's UI |
+
+The log line to read first, once per window (ACC, a clean run):
+
+```text
+framegen: extrapolation: 900 eyes warped (900 in the output chain itself, 900 with the focus view's own vectors in its
+box), 0 copied (no vectors of their frame); of the pixels counted (every 16th) 30.0% moved, 0.0% suppressed (the
+unwarped pixel), 9.2% at an edge (two surfaces, each moved with its own push), 0.0% held by the colour check (900 eyes
+checked against the real frame before), 0.0% the game's UI kept (0 eyes with its mask); copy and warp GPU 3.706 ms a slot
+```
+
+`framegen: extrapolation by region ...` splits the same numbers into the focus box, the periphery's middle and the edge
+band, with the size of the push in each: that tells you **where** a problem is.
+
+### Before your first headset run
+
+Most early bugs are a wrong convention. Check each of these in your own log line before you hand the core anything:
+
+- **Direction and units.** `motion` points **to the frame before**, x right and y down, in the view's **render**
+  pixels. A game's vectors in UV units or pointing forward need converting. An upscaler's "MV scale" that isn't 1,1
+  means they aren't in pixels yet.
+- **Full resolution.** Hand vectors at the view's render size. Half-size vectors made car edges visibly low-res in
+  LMU: frame generation should be invisible, so quality comes first.
+- **Jitter.** `jitter` is the jitter the view was drawn at, in the textures' texels, as the **content's** shift. An
+  upscaler's jitter offset is the sample's, so the content moves the other way. A single-pass stereo game may also
+  draw a different jitter than it reports (AC EVO draws half the horizontal jitter and flips the right eye's
+  vertical): measure it, don't assume.
+- **`fresh`.** 1 only when the vectors were made for the frame being submitted. Stale vectors handed as fresh push
+  the picture by the wrong frame's motion; `fresh` 0 makes the core repeat the real frame instead, which is safe.
+- **Depth.** `depthTerms` such that `depth = depthTerms[0] + depthTerms[1] / distance` (a reversed infinite
+  projection: 0 and its near plane). The core uses depth to tell near from far at edges and in the forward splat.
+
+### The image swims or wobbles when you turn your head, even parked
+
+- **See it:** the whole picture judders on head turns, with the car standing still.
+- **Log:** add a head check of your own. ACC's, with the car still:
+  `acc framegen: head check (eye 0, mean px a frame over N frames): at 1.5 m camera 10.0, head 0.46, left 10.46 ...`.
+  The game's vectors moved 10 px, the head pose we read moved 0.46 px, so 10.46 px of head motion was left in. After
+  the fix: `head 9.00, left 2.68`.
+- **Cause:** the head's own motion was never taken out of the vectors (the runtime already reprojects for the head).
+  In ACC it was the **pose**: the game (through OpenComposite) locates its views **twice a frame**, once in its scene
+  space and once in a **VIEW** space. The VIEW-space eyes sit at plus and minus half the IPD with no turn, so the
+  newest pose had no head motion in it.
+- **Fix:** take head motion only from locates in the scene's space: skip any whose space is a VIEW reference space
+  (or whose eyes are at about plus and minus half the IPD with no rotation). Simpler still: hand the game's vectors as
+  they are with `headRemoved` 0, and the core takes a head-only reprojection out of them for you.
+- **Field:** `SqvfrFramegenView::headRemoved`; poses from `qvfr_note_views` (called at **every** xrLocateViews).
+
+### The focus box shimmers when your eyes move
+
+- **See it:** fine with a fixed focus box; with eye tracking, the sharp area jitters or swims as the gaze moves.
+- **Log:** a focus check of your own. ACC's after the fix:
+  `acc framegen: focus check ... box moved in 600 frames (by 27.34 px): ... left 0.11 (with the box's move left out
+  27.33)`.
+  The box moved 27 px a frame and only 0.1 px of that leaked into the vectors. Before, all 27 px did.
+- **Cause:** a focus view's vector ends in the **previous** frame's focus render, which was drawn with the previous
+  frame's box. ACC's code placed both ends with this frame's box, so every box move (gaze, convergence) looked like
+  motion.
+- **Fix:** place the "before" end with the box that frame was drawn with (keep your frame records), not today's.
+- **Field:** `framegen_view` for views 2-3; `focusVectors` in `SqvfrFramegenCaps`.
+
+### Car edges fringe, and a sliver tears off near edges, inside the focus box
+
+- **See it:** sharp in the real frame, but a fringe at car edges and a thin wrong sliver (AC EVO: a rear quarter
+  panel) in generated frames, inside the focus box.
+- **Log:** `framegen: extrapolation: 450 eyes warped (... 0 with the focus view's own vectors in its box)`. That 0 is
+  the clue.
+- **Cause:** with no focus vectors, the core warps the focus box with the **periphery's** vectors. At a 20% periphery
+  one vector texel covers 5x5 output pixels: far too coarse for edges you look straight at.
+- **Fix:** hand the focus views' own vectors and depth (your focus upscaler's inputs are usually right there) as views
+  2 and 3, and set `focusVectors` 1. The count in the log then matches the eyes warped.
+- **Field:** `SqvfrFramegenCaps::focusVectors`, `framegen_view(2|3, ...)`.
+
+### Particles, smoke, spray and dust go blocky
+
+- **See it:** solid geometry is clean, but particles and fog turn into blocks in generated frames, in both eyes.
+- **Log:** `framegen: reactive: 0.00% of the counted pixels held as reactive` (or no reactive line at all).
+- **Cause:** transparent effects have no vectors of their own. The warp drags them with the surface behind, in blocks
+  the size of a vector texel.
+- **Fix:** hand a reactive mask: one channel 0-1 over the vectors' texels where the pixels don't move with the
+  vectors. A game with DLSS usually has one already (its "bias current colour" mask). The core keeps the real frame's
+  pixel there by the mask's value (`framegen_reactive_threshold`, default 0.1); `framegen_debug=1` tints it yellow.
+  (AC EVO: fix in testing.)
+- **Field:** `SqvfrFramegenView::reactive` (`reactiveState` on D3D12).
+
+### The HUD smears or doubles
+
+- **See it:** gauges, text and menus wobble or ghost in generated frames.
+- **Log:** `... 0.0% the game's UI kept (0 eyes with its mask)`.
+- **Cause:** the HUD is drawn over the scene with no vectors of its own, so it gets pushed with the world behind it.
+- **Fix:** hand the game's UI coverage: `uiMask` 1 in the caps and `qvfr_ui_mask` (an R8 texture, 1 minus the UI's
+  coverage, laid out as your views atlas). The core keeps the real frame's pixels where the UI is. Today it needs
+  `qvfr_separate_views`; a per-view mask for other games is planned.
+- **Field:** `SqvfrFramegenCaps::uiMask`, `qvfr_ui_mask`.
+
+### Frame generation never starts: the game waits and ends frames on different threads
+
+- **See it:** the game runs at the full refresh or stutters; nothing is generated.
+- **Log:** `framegen: off (the game waits for frames on another thread than it ends them ...)`, or with the fix:
+  `framegen: split threads: the game waits for frames on thread 47488 and ends them on thread 50776 ...`.
+- **Cause:** some games (ATS/ETS2, AC EVO) call xrWaitFrame on their main thread and xrEndFrame on their render thread.
+  The generated frame has to be sent from the ending thread.
+- **Fix:** in the core: the generated frame goes out on the ending thread and the game's wait is held for it. Only
+  Fixed 2x works this way (not Automatic), and the late-frame cover is off. Nothing for your mod to do but know it.
+
+### The overlay says frame generation is off, but the log says it runs
+
+- **See it:** the performance overlay shows the plain frame rate and "pacing", while frames are being generated.
+- **Log:** `framegen: real 450, generated 450, missed 0 ...` every window.
+- **Cause:** a core bug: frame generation timed itself with the overlay's clock, which isn't set when the overlay's
+  CPU timing is off (plain-eyes games), so its times read 0. Fixed in the core (its own clock).
+- **Fix:** none for you. While you develop, trust the log's `framegen: real ..., generated ...` line.
+
+### Traffic doubles: a decoded flag that is never set
+
+- **See it:** other vehicles double, while the world around them is clean.
+- **Log:** ATS logs its vectors by distance band, with the share of pixels whose TAA history was dropped:
+  `scs framegen: the eyes' vectors by distance ... history dropped 0.00%` in every band and every window.
+- **Cause:** we decoded the game's TAA flag from the wrong bit. The flag we read was another field, set on 0.00% of
+  pixels. On the right bit, the player's own cab (under 2 m) reads 100% and the roadside 0.3-0.5%.
+- **Fix:** when you decode anything of the game's (a flag, a stencil bit, an ID), log its share by distance band
+  before you rely on it. 0% everywhere or 100% everywhere means the wrong bit.
+
+### Strips beside window frames and mirrors at speed (red and cyan)
+
+- **See it:** at speed, red or cyan tinted strips (or doubling with debug off) right beside still cockpit parts: the
+  window frame, the mirrors, the A-pillars.
+- **Log:** `framegen: extrapolation by region` shows the edge band's suppressed and colour-held shares rising with
+  speed, with pushes over 100 px there.
+- **Cause:** disocclusion. The world slides out from behind a still part of the car. The warp looks backwards along
+  the vectors for each pixel's source, and there is none there in the real frame, so it can't settle (more steps
+  change nothing). The colour check then fires falsely: that pixel was hidden behind the frame before.
+- **Fix:** in the core: big pushes in the periphery (8 px or more) go through a forward splat, which moves each
+  pixel to where it goes and fills the gaps from the farther surface (tinted blue). Its log line:
+  `framegen: the forward splat: ...`; `framegen_splat=0` turns it off to compare. Your part: correct depth, since
+  the splat tells near from far by it. (Fix in testing.)
+
+### Periphery doubling on trees and fences, and growing ovals on the road
+
+- **See it:** thin objects (trees, fences, posts) doubled in the periphery; sometimes an untinted oval on the road
+  ahead that grows and shrinks.
+- **Log / tint:** cyan and magenta on the doubled objects, no red. The ovals are untinted.
+- **Cause:** in the core, three things: the colour check was too strict for a low-resolution periphery's shimmer, so
+  it held the real frame's pixel in the old place (cyan); edges blended thin objects at both their spots, since one
+  vector texel covers 5x5 output pixels at a 20% periphery (magenta); and a hard "still" cutoff (pushes under 0.05
+  px shown as is) drew a visible border around the nearly still middle of the view: the oval.
+- **Fix:** in the core (confirmed in the headset in LMU): a colour check that allows the neighbours' range, a
+  colour-guided edge blend, and a still cutoff of 0.01 px. Nothing for your mod. A very low periphery makes doubling
+  more likely: its vectors are coarse.
+
+## 12. When working on this as an agent
 
 - Follow sections 2 and 6 strictly. If a feature seems to need a code patch, stop and say so before writing one.
 - Keep public files free of game internals (section 2, "Never").
