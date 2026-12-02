@@ -914,6 +914,10 @@ unwarped pixel), 9.2% at an edge (two surfaces, each moved with its own push), 0
 checked against the real frame before), 0.0% the game's UI kept (0 eyes with its mask); copy and warp GPU 3.706 ms a slot
 ```
 
+**First, is it frame generation at all?** Before chasing a double image or a smear in generated frames, look at the
+same spot with frame generation off. AC EVO's windshield ghost looked like frame generation's doubling, but it was
+the game's own spray depth fade, there with frame generation off too.
+
 `framegen: extrapolation by region ...` splits the same numbers into the focus box, the periphery's middle and the edge
 band, with the size of the push in each: that tells you **where** a problem is.
 
@@ -932,6 +936,9 @@ Most early bugs are a wrong convention. Check each of these in your own log line
   vertical): measure it, don't assume.
 - **`fresh`.** 1 only when the vectors were made for the frame being submitted. Stale vectors handed as fresh push
   the picture by the wrong frame's motion; `fresh` 0 makes the core repeat the real frame instead, which is safe.
+- **Other moving objects.** Every moving thing needs its own motion in the vectors (other cars, traffic). An
+  upscaler's vectors usually have it already (AC EVO's DLSS vectors carry other cars' motion); depth-and-camera
+  reprojection alone doesn't.
 - **Depth.** `depthTerms` such that `depth = depthTerms[0] + depthTerms[1] / distance` (a reversed infinite
   projection: 0 and its near plane). The core uses depth to tell near from far at edges and in the forward splat.
 
@@ -948,7 +955,8 @@ Most early bugs are a wrong convention. Check each of these in your own log line
   newest pose had no head motion in it.
 - **Fix:** take head motion only from locates in the scene's space: skip any whose space is a VIEW reference space
   (or whose eyes are at about plus and minus half the IPD with no rotation). Simpler still: hand the game's vectors as
-  they are with `headRemoved` 0, and the core takes a head-only reprojection out of them for you.
+  they are with `headRemoved` 0, and the core takes a head-only reprojection out of them for you (AC EVO does this
+  with its DLSS vectors).
 - **Field:** `SqvfrFramegenView::headRemoved`; poses from `qvfr_note_views` (called at **every** xrLocateViews).
 
 ### The focus box shimmers when your eyes move
@@ -983,10 +991,22 @@ Most early bugs are a wrong convention. Check each of these in your own log line
 - **Cause:** transparent effects have no vectors of their own. The warp drags them with the surface behind, in blocks
   the size of a vector texel.
 - **Fix:** hand a reactive mask: one channel 0-1 over the vectors' texels where the pixels don't move with the
-  vectors. A game with DLSS usually has one already (its "bias current colour" mask). The core keeps the real frame's
-  pixel there by the mask's value (`framegen_reactive_threshold`, default 0.1); `framegen_debug=1` tints it yellow.
-  (AC EVO: fix in testing.)
-- **Field:** `SqvfrFramegenView::reactive` (`reactiveState` on D3D12).
+  vectors. A game with DLSS may have one already (its "bias current colour" mask), but check what it marks first (next
+  bug). Say how to read it with `reactiveBits`: -1 by its value over `framegen_reactive_threshold` (default 0.1), or
+  bit flags (next bug). Left at 0 the core ignores the mask. `framegen_debug=1` tints held pixels yellow.
+- **Field:** `SqvfrFramegenView::reactive`, `reactiveBits` (`reactiveState` on D3D12).
+
+### Dash screens, mirrors and side cameras smear
+
+- **See it:** the car's own screens, mirrors and camera views smear or wobble in generated frames; the world is fine.
+- **Log / tint:** with the mask read by value, `framegen: reactive: ...` holds almost nothing; the screens aren't
+  yellow with `framegen_debug=1`.
+- **Cause:** AC EVO's DLSS bias mask isn't a smoke mask. It is a **binary** flag, 0 or 0xff, that the game sets on its
+  UI-like surfaces (screens, mirrors, camera views). Read as a 0-1 value it was handled as a soft particle mask.
+- **Fix:** look at the mask's values in a capture before you use it. AC EVO's mod declares `reactiveBits` = 0xff, so
+  the core holds the real frame's pixel fully wherever the byte has those bits set. A player can override it with
+  `framegen_reactive_bits` in the ini.
+- **Field:** `SqvfrFramegenView::reactiveBits`.
 
 ### The HUD smears or doubles
 
@@ -1005,8 +1025,38 @@ Most early bugs are a wrong convention. Check each of these in your own log line
   `framegen: split threads: the game waits for frames on thread 47488 and ends them on thread 50776 ...`.
 - **Cause:** some games (ATS/ETS2, AC EVO) call xrWaitFrame on their main thread and xrEndFrame on their render thread.
   The generated frame has to be sent from the ending thread.
-- **Fix:** in the core: the generated frame goes out on the ending thread and the game's wait is held for it. Only
-  Fixed 2x works this way (not Automatic), and the late-frame cover is off. Nothing for your mod to do but know it.
+- **Fix:** in the core: the generated frame goes out on the ending thread and the game's wait is held for it. The
+  late-frame cover is off on split threads. Nothing for your mod to do but know it.
+
+### Automatic 2x never engages, or slots are refused, on split threads
+
+- **See it:** Automatic stays at the full rate while the game struggles, or switches but generated frames are refused.
+- **Log:** `framegen: split threads (the game waits on thread ..., ends on ...)` together with Automatic lines whose
+  CPU need looks far too small.
+- **Cause:** in the core: Automatic measured the game's CPU need as its frame interval minus the time its xrWaitFrame
+  was held. On split threads (AC EVO's GameThread) that hold isn't the render thread's work, so the need came out wrong.
+- **Fix:** in the core: on split threads the need is the larger of the waiting thread's work outside xrWaitFrame and
+  the render thread's xrBeginFrame to xrEndFrame. Nothing for your mod to do.
+
+### Automatic never goes back to the full rate at a low "2x below" setting
+
+- **See it:** with "2x below" set low, Automatic drops to 2x and stays there even when the game could run at the full
+  rate again.
+- **Log:** no `framegen automatic: 2x -> full rate` line after the game's load drops.
+- **Cause:** in the core: the way back always asked for the full refresh plus the headroom, whatever "2x below" was.
+- **Fix:** in the core: it returns when the full rate's predicted share is at least "2x below" times (1 + headroom),
+  and keeps the old rule when that product is 100% or more. Log:
+  `framegen automatic: 2x -> full rate (why: the full rate's predicted share ...)`.
+
+### Hitches when you click a headset menu slider
+
+- **See it:** a short freeze each time a frame generation setting changes in the headset menu.
+- **Log:** many full live re-applies in a row, one per click.
+- **Cause:** in the core: every ini write re-applied everything (the focus box, the API path), even when only a frame
+  generation key changed.
+- **Fix:** in the core: it compares the keys that changed and re-applies only frame generation, and menu writes wait
+  500 ms for the last click. Log: `live: frame generation's keys only (...)`. Your own settings should do the same:
+  apply only what changed (section 7's settings are re-read once a second, never per draw).
 
 ### The overlay says frame generation is off, but the log says it runs
 
