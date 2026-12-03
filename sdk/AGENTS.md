@@ -1058,6 +1058,20 @@ Most early bugs are a wrong convention. Check each of these in your own log line
   500 ms for the last click. Log: `live: frame generation's keys only (...)`. Your own settings should do the same:
   apply only what changed (section 7's settings are re-read once a second, never per draw).
 
+### Interpolation drops half the frames on some headsets
+
+- **See it:** with interpolation (instead of extrapolation), judder, even though the GPU is on time.
+- **Log:** missed or discarded frames at 20-35 a second, against 3-8 with extrapolation (Pimax, with the core's own
+  swapchain).
+- **Cause:** not pinned down yet. It isn't the swapchain (the core's own one does it too) or GPU time.
+- **Fix:** use extrapolation (the default). Nothing for your mod to do.
+
+### An A/B test's timer freezes when slots run late
+
+- **See it:** during an A/B test the timer stops and no "test invalid" notice shows, although slots are late.
+- **Cause:** in the core: the timer only advanced on generated frames, so with every slot missed it never moved.
+- **Fix:** in the core: it ticks on missed slots too. If the timer stops, check the log's `missed` count.
+
 ### The overlay says frame generation is off, but the log says it runs
 
 - **See it:** the performance overlay shows the plain frame rate and "pacing", while frames are being generated.
@@ -1065,6 +1079,28 @@ Most early bugs are a wrong convention. Check each of these in your own log line
 - **Cause:** a core bug: frame generation timed itself with the overlay's clock, which isn't set when the overlay's
   CPU timing is off (plain-eyes games), so its times read 0. Fixed in the core (its own clock).
 - **Fix:** none for you. While you develop, trust the log's `framegen: real ..., generated ...` line.
+
+### Traffic, mirrors and close objects double: vectors with only the camera's motion
+
+- **See it:** the road and scenery are clean, but other vehicles, the mirrors' content and close objects double;
+  with `framegen_debug=1` they show cyan (held by the colour check).
+- **Log:** ATS: `per-vehicle vectors: views with them 0`.
+- **Cause:** the vectors came from the game's TAA reprojection, which only knows the camera's motion. Anything that
+  moves on its own has no motion in them.
+- **Fix:** give movers their own vectors. ATS's mod decodes each vertex shader's clip-matrix rows (from its DXBC),
+  matches draws from one frame to the next, and draws the moving ones again into a vector target with this frame's
+  and the last frame's matrices. Optical flow is no substitute here: too coarse, and it smears.
+- **Field:** `SqvfrFramegenView::motion` (what goes into it).
+
+### The frame rate halves and frame generation looks off: heavy work on the render thread
+
+- **See it:** with your per-object vectors on, the game drops to half the refresh and nothing seems generated.
+- **Log:** `framegen: real ..., generated 0 ... missed 450`, and your own CPU line (ATS: `CPU a frame ... 8.287 ms
+  analysing`).
+- **Cause:** ATS's mod matched same-mesh draws pairwise (O(n^2)) on the game's render thread, so the game missed
+  every slot.
+- **Fix:** do per-draw analysis on a thread of your own; skip meshes drawn more than 8 times a view (foliage,
+  instanced props); cap how many draws you re-draw a frame. Log your own cost per frame, so you see it.
 
 ### Traffic doubles: a decoded flag that is never set
 
