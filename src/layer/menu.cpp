@@ -118,7 +118,7 @@ MenuLaunch menu_launch_sizes() {
         // The output's largest size (quad/output_density.h): the D3D12 chain is made once at launch.
         double cap = 0;
         if (experiment.composing() && !nativeQuad.active && experiment.focusLayer == 0) {
-            cap = output_density_cap(quad.nativeW, quad.nativeH, quad.maxW, quad.maxH,
+            cap = output_density_cap(quad.nativeW, quad.nativeH, quad.maxW, quad.maxH, quad.maxSwapW, quad.maxSwapH,
                                      experiment.outputDensityMax.load(std::memory_order_relaxed));
             if (!experiment.views4ComposeD3D11 && quad.outChain)
                 cap = std::min(cap, quad.outDensity.chainScale);

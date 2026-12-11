@@ -40,8 +40,8 @@ XrExtent2Di views4_output_extent(const OutputDensity& d) {
 }
 
 void views4_output_chain(OutputDensity& d, bool slicesAllowed) {
-    d.slices = slicesAllowed && output_eyes_in_slices(quad.nativeW, quad.maxW);
-    d.cap = output_density_cap(quad.nativeW, quad.nativeH, quad.maxW, quad.maxH,
+    d.slices = slicesAllowed && output_eyes_in_slices(quad.nativeW, quad.maxSwapW);
+    d.cap = output_density_cap(quad.nativeW, quad.nativeH, quad.maxW, quad.maxH, quad.maxSwapW, quad.maxSwapH,
                                experiment.outputDensityMax.load(std::memory_order_relaxed), d.slices);
     if (d.vramCap >= 1)
         d.cap = std::min(d.cap, d.vramCap);
@@ -56,17 +56,26 @@ void views4_output_chain(OutputDensity& d, bool slicesAllowed) {
     d.chainScale = output_chain_scale(want, d.cap);
     d.eyeW = static_cast<uint32_t>(output_density_pixels(quad.nativeW, d.chainScale, 1, 0));
     d.eyeH = static_cast<uint32_t>(output_density_pixels(quad.nativeH, d.chainScale, 1, 0));
-    // Both eyes side by side in the chain: each at most half its largest width (quad/output_density.h); in slices, the
-    // whole width.
-    d.eyeW = std::min(d.eyeW, output_eye_max_width(quad.maxW, d.slices));
-    d.eyeH = std::min(d.eyeH, output_eye_max_height(quad.maxH));
+    // Each eye within the runtime's largest view; side by side, the pair within the largest swapchain image
+    // (quad/output_density.h).
+    const uint32_t eyeMaxW = output_eye_max_width(quad.maxW, quad.maxSwapW, d.slices);
+    const uint32_t eyeMaxH = output_eye_max_height(quad.maxH, quad.maxSwapH);
+    d.eyeW = std::min(d.eyeW, eyeMaxW);
+    d.eyeH = std::min(d.eyeH, eyeMaxH);
     if (d.wanted <= 0)  // the first chain: the launch density until a composition measures it
         d.target = output_density_next(want, 1, d.cap);
     d.scale = std::min(d.target, d.chainScale);
+    logf(
+        "output size: eye %ux%u (%.0f%% of the native %ux%u), per-eye cap %ux%u (the runtime's largest view %ux%u), "
+        "chain %ux%u%s within the swapchain limit %ux%u (%s)",
+        d.eyeW, d.eyeH, d.chainScale * 100, quad.nativeW, quad.nativeH, eyeMaxW, eyeMaxH, quad.maxW, quad.maxH,
+        d.slices ? d.eyeW : 2 * d.eyeW, d.eyeH, d.slices ? " x 2 slices" : " side by side",
+        output_texture_max(quad.maxSwapW), output_texture_max(quad.maxSwapH),
+        quad.maxSwapW ? "the runtime's largest swapchain image" : "the D3D texture limit");
 }
 
 void views4_output_density(OutputDensity& d, const char* who) {
-    d.cap = output_density_cap(quad.nativeW, quad.nativeH, quad.maxW, quad.maxH,
+    d.cap = output_density_cap(quad.nativeW, quad.nativeH, quad.maxW, quad.maxH, quad.maxSwapW, quad.maxSwapH,
                                experiment.outputDensityMax.load(std::memory_order_relaxed), d.slices);
     if (d.vramCap >= 1)
         d.cap = std::min(d.cap, d.vramCap);

@@ -24,6 +24,7 @@
 #include "probe/hang_watch.h"
 #include "probe/pass_census.h"
 #include "probe/vram_census.h"
+#include "quad/output_density.h"
 #include "quad/session_graphics.h"
 #include "xr.h"
 #include "layer/frame_latency.h"
@@ -85,22 +86,42 @@ TurboWait turboWait(qpc_ns);
 
 }  // namespace
 
+// The runtime's largest swapchain image (XrSystemGraphicsProperties), 0 x 0 when it doesn't say: the limit for an image
+// holding both eyes side by side. maxImageRectWidth/Height are a limit per projection view (quad/output_density.h).
+static void runtime_swapchain_max(XrInstance instance, XrSystemId system, uint32_t& width, uint32_t& height) {
+    width = height = 0;
+    PFN_xrVoidFunction function = nullptr;
+    if (!next.GetInstanceProcAddr ||
+        XR_FAILED(next.GetInstanceProcAddr(instance, "xrGetSystemProperties", &function)) || !function)
+        return;
+    XrSystemProperties properties{XR_TYPE_SYSTEM_PROPERTIES};
+    if (XR_FAILED(reinterpret_cast<PFN_xrGetSystemProperties>(function)(instance, system, &properties))) return;
+    width = properties.graphicsProperties.maxSwapchainImageWidth;
+    height = properties.graphicsProperties.maxSwapchainImageHeight;
+}
+
 XrResult XRAPI_CALL layerEnumerateViewConfigurationViews(XrInstance instance, XrSystemId system,
                                                          XrViewConfigurationType type, uint32_t capacity,
                                                          uint32_t* countOutput, XrViewConfigurationView* views) {
     XrResult r = next.EnumerateViewConfigurationViews(instance, system, type, capacity, countOutput, views);
     const bool stereo = XR_SUCCEEDED(r) && views && countOutput && *countOutput > 0 && capacity > 0 &&
                         type == XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO;
+    uint32_t maxSwapW = 0, maxSwapH = 0;
+    if (stereo) runtime_swapchain_max(instance, system, maxSwapW, maxSwapH);
     if (stereo) {
         std::lock_guard guard(quad.mutex);
         quad.nativeW = views[0].recommendedImageRectWidth;
         quad.nativeH = views[0].recommendedImageRectHeight;
         quad.maxW = views[0].maxImageRectWidth;
         quad.maxH = views[0].maxImageRectHeight;
+        quad.maxSwapW = maxSwapW;
+        quad.maxSwapH = maxSwapH;
         runtime_info(L"recommended_width", std::to_wstring(views[0].recommendedImageRectWidth));
         runtime_info(L"recommended_height", std::to_wstring(views[0].recommendedImageRectHeight));
         runtime_info(L"max_width", std::to_wstring(views[0].maxImageRectWidth));
         runtime_info(L"max_height", std::to_wstring(views[0].maxImageRectHeight));
+        runtime_info(L"max_swapchain_width", std::to_wstring(maxSwapW));
+        runtime_info(L"max_swapchain_height", std::to_wstring(maxSwapH));
     }
     // views4: ACE's "eye" holds one outer and one focus view side by side (views4_layout.h), so its
     // double-wide target holds all four.
@@ -142,11 +163,13 @@ XrResult XRAPI_CALL layerEnumerateViewConfigurationViews(XrInstance instance, Xr
                                        : " (twice each way: room for a focus view beside its eye)");
     if (XR_SUCCEEDED(r) && views && countOutput && (experiment.eyeScale != 1.0 || experiment.views4))
         for (uint32_t i = 0; i < *countOutput && i < capacity; ++i) {
-            // ACE's swapchain is double-wide, so twice the width must stay within the runtime's maximum (a game with
-            // separate views submits one view per eye).
-            const uint32_t maxWidth = views[i].maxImageRectWidth / (separate ? 1 : 2);
+            // Each view within the runtime's largest image rect (a limit per view); ACE's swapchain is double-wide,
+            // so the pair also within the largest swapchain image (a game with separate views: one view per image).
+            const uint32_t maxWidth = separate ? output_view_max(views[i].maxImageRectWidth, maxSwapW)
+                                               : output_eye_max_width(views[i].maxImageRectWidth, maxSwapW);
+            const uint32_t maxHeight = output_eye_max_height(views[i].maxImageRectHeight, maxSwapH);
             const uint32_t maxW = views[i].maxImageRectWidth ? std::max(64u, maxWidth) : UINT32_MAX;
-            const uint32_t maxH = views[i].maxImageRectHeight ? std::max(64u, views[i].maxImageRectHeight) : UINT32_MAX;
+            const uint32_t maxH = views[i].maxImageRectHeight ? std::max(64u, maxHeight) : UINT32_MAX;
             auto wanted = static_cast<uint32_t>(views[i].recommendedImageRectWidth * widthScale);
             auto wantedH = static_cast<uint32_t>(views[i].recommendedImageRectHeight * heightScale);
             // A game drawing both eyes side by side in its own targets (ACC's API path, its room offered): the pair within
@@ -174,9 +197,12 @@ XrResult XRAPI_CALL layerEnumerateViewConfigurationViews(XrInstance instance, Xr
         game->views_offered(views[0].recommendedImageRectWidth, views[0].recommendedImageRectHeight);
     if (XR_SUCCEEDED(r) && views && countOutput)
         for (uint32_t i = 0; i < *countOutput && i < capacity; ++i)
-            logf("xrEnumerateViewConfigurationViews type=%d view=%u recommended=%ux%u max=%ux%u samples=%u", type, i,
-                 views[i].recommendedImageRectWidth, views[i].recommendedImageRectHeight, views[i].maxImageRectWidth,
-                 views[i].maxImageRectHeight, views[i].recommendedSwapchainSampleCount);
+            logf(
+                "xrEnumerateViewConfigurationViews type=%d view=%u recommended=%ux%u max=%ux%u samples=%u "
+                "max_swapchain=%ux%u",
+                type, i, views[i].recommendedImageRectWidth, views[i].recommendedImageRectHeight,
+                views[i].maxImageRectWidth, views[i].maxImageRectHeight, views[i].recommendedSwapchainSampleCount,
+                maxSwapW, maxSwapH);
     // A baseline run sized to match a QVFR run's periphery eyes in pixels ([experiment] baseline_match=WxH, written by
     // the ACC test files from the QVFR run's log): the eye size it got next to the one it is meant to match.
     if (XR_SUCCEEDED(r) && views && stereo) {

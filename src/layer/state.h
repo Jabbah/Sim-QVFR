@@ -516,7 +516,7 @@ struct OutputDensity {
     double vramCap = 0;     // the scale the video memory left allows (output_vram_scale), 0 none: a lower cap
     uint32_t eyeW = 0, eyeH = 0;  // the chain's eye, pixels
     // Each eye a slice of its own (the chain two slices of eyeW x eyeH) instead of side by side: two native eyes don't
-    // fit across the runtime's largest image (Varjo; output_eyes_in_slices). The D3D11 chain only.
+    // fit across the runtime's largest swapchain image (output_eyes_in_slices). The D3D11 chain only.
     bool slices = false;
     double logged = 0;      // the scale last logged
 };
@@ -527,7 +527,8 @@ struct OutputDensity {
 struct Quad {
     std::mutex mutex;
     uint32_t nativeW = 0, nativeH = 0;      // runtime's recommended eye size (before eye_scale)
-    uint32_t maxW = 0, maxH = 0;            // the runtime's largest eye image (output_density_cap)
+    uint32_t maxW = 0, maxH = 0;            // the runtime's largest image rect, per view (output_density_cap)
+    uint32_t maxSwapW = 0, maxSwapH = 0;    // the runtime's largest swapchain image, 0 unknown (output_density_cap)
     uint32_t reportedW = 0, reportedH = 0;  // what ACE was offered
     XrSwapchain appChain = XR_NULL_HANDLE;  // ACE's double-wide colour swapchain
     uint32_t appW = 0, appH = 0;

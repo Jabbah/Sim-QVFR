@@ -105,7 +105,7 @@ bool v4d3d11_resources(XrSession session, int64_t format) {
                 const double was = density.chainScale;
                 v4d3d11.outDensity.vramCap = fits;
                 density.vramCap = fits;
-                views4_output_chain(density);
+                views4_output_chain(density, true);
                 if (std::fabs(fits - vramLogged) > 1e-9)
                     logf("views4 d3d11: the output chain at %.0f%% of the native eye, not %.0f%%: the video memory left (%.0f "
                          "MB, 1024 MB kept for the game) takes no more; looked at again every 900 compositions",
@@ -126,8 +126,8 @@ bool v4d3d11_resources(XrSession session, int64_t format) {
     out.usageFlags = XR_SWAPCHAIN_USAGE_COLOR_ATTACHMENT_BIT | XR_SWAPCHAIN_USAGE_SAMPLED_BIT;
     out.format = format;
     out.sampleCount = out.faceCount = out.mipCount = 1;
-    // Both eyes side by side, or (density.slices: two don't fit across the runtime's largest image, Varjo) each in a
-    // slice of its own at the whole width.
+    // Both eyes side by side, or (density.slices: two don't fit across the runtime's largest swapchain image) each in
+    // a slice of its own at the whole width.
     out.arraySize = density.slices ? 2 : 1;
     out.width = density.slices ? density.eyeW : 2 * density.eyeW;
     out.height = density.eyeH;
@@ -173,13 +173,14 @@ bool v4d3d11_resources(XrSession session, int64_t format) {
     v4d3d11.outW = density.eyeW;
     v4d3d11.outH = density.eyeH;
     v4d3d11.failed = false;
-    logf("views4 d3d11: %soutput chain %p %ux%u%s (%u images, format %lld, ~%.0f MB at 4 bytes a pixel; %.0f%% of the "
-         "%ux%u native eye, up to %.0f%%), focus box %.0f%% x %.0f%%, feather %.0f%%",
-         growing ? "larger " : "", static_cast<void*>(chain), out.width, out.height,
-         density.slices ? ", one slice per eye (two eyes don't fit across the runtime's largest image)" : "", count,
-         static_cast<long long>(format), 4.0 * out.width * out.height * out.arraySize * count / (1024.0 * 1024.0),
-         density.chainScale * 100, nativeW, nativeH, density.cap * 100,
-         experiment.box_x() * 100, experiment.box_y() * 100, experiment.feather * 100);
+    logf(
+        "views4 d3d11: %soutput chain %p %ux%u%s (%u images, format %lld, ~%.0f MB at 4 bytes a pixel; %.0f%% of the "
+        "%ux%u native eye, up to %.0f%%), focus box %.0f%% x %.0f%%, feather %.0f%%",
+        growing ? "larger " : "", static_cast<void*>(chain), out.width, out.height,
+        density.slices ? ", one slice per eye (two eyes don't fit across the runtime's largest swapchain image)" : "",
+        count, static_cast<long long>(format), 4.0 * out.width * out.height * out.arraySize * count / (1024.0 * 1024.0),
+        density.chainScale * 100, nativeW, nativeH, density.cap * 100, experiment.box_x() * 100,
+        experiment.box_y() * 100, experiment.feather * 100);
     return true;
 }
 
