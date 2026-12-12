@@ -109,6 +109,10 @@ struct Experiment {
     // feather in alpha), so the runtime samples the focus views at their own density (V4D3D11::focusChain).
     // 2: the focus views as two quad layers instead, one per eye (SteamVR misplaced and warped the projection layer).
     int focusLayer = 0;
+    // [experiment] focus_layer_wmr=1: focus_layer kept on Windows Mixed Reality (a test). By default (0) it falls back to
+    // the composed picture there for the session (focus_layer_for_runtime): WMR shows a projection view smaller than
+    // its recommended size black, and focus_layer submits the game's periphery at its own, smaller size.
+    bool focusLayerWmr = false;
     // focus_layer (not native quad views): the focus layer's outer edge, as a share of the box (the feather's units),
     // that fades out to nothing over the periphery's own colour ([experiment] focus_layer_edge, percent, default 3;
     // 0: a hard opaque edge, round 2's). Hides a hard line and the runtime's colour fringe at the layer's edge.

@@ -220,16 +220,42 @@ XrResult XRAPI_CALL layerEnumerateViewConfigurationViews(XrInstance instance, Xr
     return r;
 }
 
+// The runtime's name (xrGetInstanceProperties), "" when it doesn't say.
+static std::string runtime_name(XrInstance instance) {
+    XrInstanceProperties properties{XR_TYPE_INSTANCE_PROPERTIES};
+    PFN_xrVoidFunction function = nullptr;
+    const bool known = next.GetInstanceProcAddr &&
+                       XR_SUCCEEDED(next.GetInstanceProcAddr(instance, "xrGetInstanceProperties", &function)) &&
+                       function &&
+                       XR_SUCCEEDED(reinterpret_cast<PFN_xrGetInstanceProperties>(function)(instance, &properties));
+    return known ? properties.runtimeName : "";
+}
+
+// focus_layer on Windows Mixed Reality: composed instead for the session. focus_layer submits the game's periphery at
+// its own size, smaller than the runtime's recommended one, and WMR shows such a projection view black
+// (recon: layer/wmr-output-size). [experiment] focus_layer_wmr=1 keeps it on for a test. At xrCreateSession, before
+// the game makes its swapchains: the output chain is then made as usual.
+static void focus_layer_for_runtime(XrInstance instance) {
+    const std::string name = runtime_name(instance);
+    if (name.find("Windows Mixed Reality") == std::string::npos) return;
+    if (experiment.focusLayerWmr) {
+        log_line(
+            "focus_layer: kept on Windows Mixed Reality ([experiment] focus_layer_wmr=1, a test): it shows a "
+            "projection view smaller than its recommended size black");
+        return;
+    }
+    experiment.focusLayer = 0;
+    log_line(
+        "focus_layer: off on Windows Mixed Reality: it shows a projection view smaller than its recommended size "
+        "black; composed instead");
+}
+
 // focus_layer with focus_layer_alpha unset: how the runtime blends the focus layer's feather. Pimax's runtime blends
 // sRGB-encoded values and ignores XR_COMPOSITION_LAYER_UNPREMULTIPLIED_ALPHA_BIT (mode 7); SteamVR,
 // and any other runtime, as OpenXR says: in linear light (mode 8).
 static void focus_layer_alpha_for_runtime(XrInstance instance) {
-    XrInstanceProperties properties{XR_TYPE_INSTANCE_PROPERTIES};
-    PFN_xrVoidFunction function = nullptr;
-    const bool known = next.GetInstanceProcAddr &&
-                       XR_SUCCEEDED(next.GetInstanceProcAddr(instance, "xrGetInstanceProperties", &function)) && function &&
-                       XR_SUCCEEDED(reinterpret_cast<PFN_xrGetInstanceProperties>(function)(instance, &properties));
-    std::string name = known ? properties.runtimeName : "";
+    const std::string name = runtime_name(instance);
+    const bool known = !name.empty();
     std::string lower = name;
     std::transform(lower.begin(), lower.end(), lower.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
     const bool encoded = lower.find("pimax") != std::string::npos;
@@ -245,12 +271,8 @@ static void focus_layer_alpha_for_runtime(XrInstance instance) {
 static void copy_at_release_for_runtime(XrInstance instance) {
     if (!experiment.views4ComposeD3D11 || game->qvfr_separate_views())
         return;  // not read from the game's swapchain image (LMU: its own eye images)
-    XrInstanceProperties properties{XR_TYPE_INSTANCE_PROPERTIES};
-    PFN_xrVoidFunction function = nullptr;
-    const bool known = next.GetInstanceProcAddr &&
-                       XR_SUCCEEDED(next.GetInstanceProcAddr(instance, "xrGetInstanceProperties", &function)) && function &&
-                       XR_SUCCEEDED(reinterpret_cast<PFN_xrGetInstanceProperties>(function)(instance, &properties));
-    const std::string name = known ? properties.runtimeName : "";
+    const std::string name = runtime_name(instance);
+    const bool known = !name.empty();
     std::string lower = name;
     std::transform(lower.begin(), lower.end(), lower.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
     experiment.copyAtRelease = lower.find("varjo") != std::string::npos;
@@ -268,6 +290,7 @@ XrResult XRAPI_CALL layerCreateSession(XrInstance instance, const XrSessionCreat
         gaze_session_created(instance, info->systemId);
     if (XR_SUCCEEDED(r))
         native_quad_plan(instance, info->systemId);  // begun as a quad view session if the runtime composes them
+    if (XR_SUCCEEDED(r) && experiment.focusLayer) focus_layer_for_runtime(instance);
     if (XR_SUCCEEDED(r) && experiment.focusLayer && experiment.focusLayerAlphaAuto)
         focus_layer_alpha_for_runtime(instance);
     if (XR_SUCCEEDED(r) && experiment.copyAtReleaseAuto)

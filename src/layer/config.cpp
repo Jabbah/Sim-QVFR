@@ -363,6 +363,7 @@ void load_experiment() {
         experiment.focusLayerEdge =
             static_cast<float>(std::min(20u, GetPrivateProfileIntW(L"experiment", L"focus_layer_edge", 3, ini.c_str()))) /
             100.0f;
+        experiment.focusLayerWmr = GetPrivateProfileIntW(L"experiment", L"focus_layer_wmr", 0, ini.c_str()) != 0;
         const UINT alphaIni = GetPrivateProfileIntW(L"experiment", L"focus_layer_alpha", 99, ini.c_str());
         experiment.focusLayerAlphaAuto = alphaIni == 99;  // unset: by the runtime at xrCreateSession
         experiment.focusLayerAlpha = static_cast<int>(experiment.focusLayerAlphaAuto ? 8u : std::min(8u, alphaIni));
