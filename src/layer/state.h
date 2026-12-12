@@ -27,6 +27,7 @@
 #include "quad/color_grade.h"
 #include "quad/compositor.h"
 #include "quad/d3d11_compositor.h"
+#include "quad/fixed_output.h"
 #include "quad/focus_offset.h"
 #include "quad/regulator_settings.h"
 #include "quad/focus_outline.h"
@@ -113,6 +114,12 @@ struct Experiment {
     // the composed picture there for the session (focus_layer_for_runtime): WMR shows a projection view smaller than
     // its recommended size black, and focus_layer submits the game's periphery at its own, smaller size.
     bool focusLayerWmr = false;
+    // [experiment] wmr_fixed_output (quad/fixed_output.h): unset auto, 0 off, 1 on. fixedOutput: what this session
+    // runs, decided at xrCreateSession (auto: on for Windows Mixed Reality only; never with focus_layer): the output
+    // chain at exactly the runtime's recommended eye size, every projection view the whole of it, the game's frames on
+    // that chain from its first (ACE's API path).
+    int wmrFixedOutputSetting = kFixedOutputAuto;
+    bool fixedOutput = false;
     // focus_layer (not native quad views): the focus layer's outer edge, as a share of the box (the feather's units),
     // that fades out to nothing over the periphery's own colour ([experiment] focus_layer_edge, percent, default 3;
     // 0: a hard opaque edge, round 2's). Hides a hard line and the runtime's colour fringe at the layer's edge.
@@ -640,6 +647,17 @@ struct Quad {
     std::vector<FgEyes> fgEyes;
     uint32_t fgLast = UINT32_MAX, fgSubmitted = UINT32_MAX;
     uint64_t fgSubmittedFrame = 0;
+    // wmr fixed output (experiment.fixedOutput; layer/fixed_output.cpp). v4Upscaled: this frame the game's eyes went into
+    // our chain enlarged (nothing composed), for views4_submit; fixedGameRect: the game's eye rects as it last submitted
+    // them (0 wide: none yet, its image's halves); fixedDrawn: the rects that upscale drew; fixedLast: what last went out
+    // on our chain, resubmitted on a frame nothing was drawn into it; fixedWhy: why this frame wasn't composed (the log).
+    // The counts go to the log when the chain or the session ends.
+    bool v4Upscaled = false, fixedLastValid = false;
+    XrRect2Di fixedGameRect[2] = {};
+    XrRect2Di fixedDrawn[2] = {};
+    XrCompositionLayerProjectionView fixedLast[2] = {};
+    const char* fixedWhy = nullptr;
+    uint64_t fixedUpscaled = 0, fixedResubmitted = 0, fixedGameChain = 0;
 };
 
 // views4 composition for a D3D11 game (experiment.views4ComposeD3D11; ACC): its eye swapchains each hold its whole

@@ -237,7 +237,7 @@ static std::string runtime_name(XrInstance instance) {
 // the game makes its swapchains: the output chain is then made as usual.
 static void focus_layer_for_runtime(XrInstance instance) {
     const std::string name = runtime_name(instance);
-    if (name.find("Windows Mixed Reality") == std::string::npos) return;
+    if (!runtime_is_wmr(name)) return;
     if (experiment.focusLayerWmr) {
         log_line(
             "focus_layer: kept on Windows Mixed Reality ([experiment] focus_layer_wmr=1, a test): it shows a "
@@ -291,6 +291,8 @@ XrResult XRAPI_CALL layerCreateSession(XrInstance instance, const XrSessionCreat
     if (XR_SUCCEEDED(r))
         native_quad_plan(instance, info->systemId);  // begun as a quad view session if the runtime composes them
     if (XR_SUCCEEDED(r) && experiment.focusLayer) focus_layer_for_runtime(instance);
+    // After focus_layer, before the game makes its swapchains: the output chain's size (views4_output_chain) follows it.
+    if (XR_SUCCEEDED(r)) fixed_output_for_runtime(runtime_name(instance));
     if (XR_SUCCEEDED(r) && experiment.focusLayer && experiment.focusLayerAlphaAuto)
         focus_layer_alpha_for_runtime(instance);
     if (XR_SUCCEEDED(r) && experiment.copyAtReleaseAuto)
@@ -473,6 +475,7 @@ XrResult XRAPI_CALL layerDestroySession(XrSession session) {
         quad.upPending = {};
         quad.upW = quad.upH = quad.upWantW = quad.upWantH = 0;
         quad.upFailed = quad.layerPeripheryOwn = false;
+        fixed_output_reset();
         quad.appImages.clear();
         quad.outImages.clear();
         quad.fgEyes.clear();
@@ -900,6 +903,7 @@ XrResult XRAPI_CALL layerDestroySwapchain(XrSwapchain swapchain) {
         quad.upPending = {};
         quad.upW = quad.upH = quad.upWantW = quad.upWantH = 0;
         quad.upFailed = quad.layerPeripheryOwn = false;
+            fixed_output_reset();
             quad.appImages.clear();
             quad.outImages.clear();
             quad.fgEyes.clear();

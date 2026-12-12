@@ -2,6 +2,7 @@
 // by the runtime's largest image and [quad] output_density_max, in steps that hold still, the chain rounded up.
 #include <cmath>
 
+#include "quad/fixed_output.h"
 #include "quad/output_density.h"
 #include "quad/qvfr_settings.h"
 #include "test_util.h"
@@ -114,5 +115,46 @@ int SIM_QVFR_TEST_MAIN() {
     check(between > 1.0 && between < 1.58 && used <= 2.0 * gb && std::fabs(between / 0.05 - std::round(between / 0.05)) < 1e-9,
           "video memory: 3 GB left: the largest step whose chain (both copies) fits 2 GB");
     check(near_(output_vram_scale(1.0, 5190, 4168, 3, 0, gb), 1.0), "video memory: native stays native");
+
+    // wmr fixed output (quad/fixed_output.h): on Windows Mixed Reality only unless the key says.
+    check(runtime_is_wmr("Windows Mixed Reality Runtime") && !runtime_is_wmr("SteamVR/OpenXR") &&
+              !runtime_is_wmr("Pimax OpenXR") && !runtime_is_wmr(""),
+          "fixed: Windows Mixed Reality told by its runtime name");
+    check(fixed_output_on(kFixedOutputAuto, true) && !fixed_output_on(kFixedOutputAuto, false),
+          "fixed: auto is on for WMR only");
+    check(!fixed_output_on(0, true) && fixed_output_on(1, false) && fixed_output_on(1, true),
+          "fixed: 0 turns it off on WMR, 1 forces it anywhere");
+    // An HP Reverb G2: 3300x3228 recommended, 6324x6188 largest view, 16384 largest swapchain image.
+    const FixedOutputChain reverb = fixed_output_chain(3300, 3228, 16384, 16384, false);
+    check(reverb.eyeW == 3300 && reverb.eyeH == 3228 && !reverb.slices && reverb.fits,
+          "fixed: the G2's chain eye is exactly the recommended 3300x3228, side by side");
+    const FixedOutputChain wide = fixed_output_chain(9000, 8000, 16384, 16384, false);
+    check(wide.eyeW == 9000 && !wide.slices && !wide.fits, "fixed: two eyes past the swapchain limit: said not to fit");
+    const FixedOutputChain sliced = fixed_output_chain(9000, 8000, 16384, 16384, true);
+    check(sliced.slices && sliced.fits, "fixed: the D3D11 chain in slices where two eyes don't fit");
+    const XrRect2Di r1 = fixed_output_rect(1, 3300, false, 3300, 3228);
+    check(r1.offset.x == 3300 && r1.offset.y == 0 && r1.extent.width == 3300 && r1.extent.height == 3228,
+          "fixed: eye 1's rect the whole recommended eye from its half");
+    check(fixed_output_rect(1, 9000, true, 9000, 8000).offset.x == 0, "fixed: in slices each eye from the left");
+    // ACE's first frame: its 2640x1291 eye image, rects 0,0 and 1320,0 of 1320x1291, enlarged over 3300x3228 each.
+    const XrRect2Di ace[2] = {{{0, 0}, {1320, 1291}}, {{1320, 0}, {1320, 1291}}};
+    const FixedUpscale up = fixed_output_upscale(2640, 1291, ace, 3300, 3300, 3228);
+    check(near_(up.src[1][0], 0.5) && near_(up.src[1][2], 0.5) && near_(up.src[0][3], 1.0) && up.dst[1][0] == 3300 &&
+              up.dst[1][2] == 3300 && up.dst[1][3] == 3228,
+          "fixed: ACE's halves enlarged over the whole eye of our chain");
+    const XrRect2Di none[2] = {};
+    const FixedUpscale halves = fixed_output_upscale(2640, 1291, none, 3300, 3300, 3228);
+    check(
+        halves.from[1].offset.x == 1320 && halves.from[1].extent.width == 1320 && halves.from[0].extent.height == 1291,
+        "fixed: no rects known yet: its image's halves");
+    const XrRect2Di outside[2] = {{{0, 0}, {1320, 1291}}, {{2000, 0}, {1320, 1291}}};
+    check(fixed_output_upscale(2640, 1291, outside, 3300, 3300, 3228).from[1].offset.x == 1320,
+          "fixed: a rect past the image: its half instead");
+    const XrRect2Di live[2] = {{{0, 0}, {1000, 980}}, {{1000, 0}, {1000, 980}}};
+    const FixedUpscale shrunk = fixed_output_upscale(2640, 1291, live, 3300, 3300, 3228);
+    check(std::abs(shrunk.src[1][0] - 1000.0 / 2640) < 1e-6 && std::abs(shrunk.src[1][3] - 980.0 / 1291) < 1e-6 &&
+              shrunk.dst[0][2] == 3300,
+          "fixed: a live periphery region enlarged over the whole eye too");
+    check(fixed_output_upscale(0, 1291, ace, 3300, 3300, 3228).dst[0][2] == 0, "fixed: no game image: nothing drawn");
     return test_result();
 }
