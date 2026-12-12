@@ -461,6 +461,7 @@ struct Focus {
     ComPtr<ID3D12Resource> sssMap, sssInfo, sssInfoRead;
     const uint32_t* sssInfoMapped = nullptr;
     UINT sssW = 0, sssH = 0;
+    UINT sssSkipW = 0, sssSkipH = 0;  // ACE's map last left alone as not screen-shaped (its "not a screen map" line)
     DXGI_FORMAT sssFormat = DXGI_FORMAT_UNKNOWN;
     bool sssStereo = false;
     uint32_t sssAceIndex = UINT32_MAX;  // ACE's index the last report named

@@ -12,6 +12,7 @@
 #include <cstring>
 #include <string>
 
+#include "games/ace/index_remap.h"
 #include "games/ace/replay_shaders.h"
 #include "games/ace/screen_shadow.h"
 #include "test_util.h"
@@ -138,6 +139,31 @@ int SIM_QVFR_TEST_MAIN() {
     screen_shadow_source_uv(m, 0.75f, 0.5f, su, sv);
     check(close_to(su, 0.5 * (0.35 + 1) / 2, 1e-6) && close_to(sv, 0.8 * 0.3, 1e-6),
           "the live periphery: the region in use");
+
+    // The screen-shaped gate: ACE's 1x1 placeholder (black_pixel, 2026-12-12 run) stays ACE's.
+    check(!screen_shadow_screen_shaped(1, 1, false, 2000, 2000), "a 1x1 map (black_pixel): not a screen map");
+    check(screen_shadow_screen_shaped(4000, 2000, true, 2000, 2000), "a stereo map the target's size: a screen map");
+    check(screen_shadow_screen_shaped(2000, 1000, true, 2000, 2000), "a stereo map at half size: a screen map");
+    check(!screen_shadow_screen_shaped(1000, 1000, true, 2000, 2000), "a stereo map under half an eye wide: not one");
+    check(screen_shadow_screen_shaped(1000, 1000, false, 2000, 2000), "a per-eye map at half the eye: a screen map");
+    check(!screen_shadow_screen_shaped(512, 512, false, 2000, 2000), "a 512x512 texture: not a screen map");
+    check(screen_shadow_screen_shaped(256, 256, false, 0, 0) && !screen_shadow_screen_shaped(16, 16, false, 0, 0),
+          "no eye size known: 64 texels each way");
+
+    // The index remap (kPatchShader's pairs): an unused pair (from -1) never matches ACE's -1 (the 2026-12-12 run's
+    // row 91.y = -1 came out 0 in the focus copy before the fix).
+    const uint32_t none = kNoIndexPair;
+    const uint32_t from[8] = {10, 11, 12, 13, 160, none, none, none};
+    const uint32_t to[8] = {131000, 131001, 131002, 131003, 131013, 0, 0, 0};
+    check(remap_index(none, from, to) == none, "ACE's -1 stays -1 (unused pairs skipped)");
+    check(remap_index(11, from, to) == 131001 && remap_index(160, from, to) == 131013, "used pairs map game -> ours");
+    check(remap_index(93, from, to) == 93 && remap_index(0, from, to) == 0, "other indices stay");
+    const uint32_t allNone[8] = {none, none, none, none, none, none, none, none};
+    const uint32_t zeros[8] = {};
+    check(remap_index(none, allNone, zeros) == none, "no pairs at all: -1 stays -1");
+    // the shader carries the same skip
+    check(std::strstr(kPatchShader, "if (from[k] == 0xffffffff) continue;") != nullptr,
+          "kPatchShader skips unused pairs (from 0xffffffff)");
 
     // The shaders, with both layouts.
     const D3D_SHADER_MACRO* layouts[2] = {kRows09, kRows010};

@@ -31,6 +31,15 @@ inline bool screen_shadow_stereo(double w, double h, double targetW, double targ
     return w > 1.5 * h;
 }
 
+// Whether ACE's map is a screen map worth resampling: each eye's part at least half an eye each way. ACE names a 1x1
+// placeholder (black_pixel) there when its screen-space shadows are off; that one stays ACE's. Unknown eye size: 64
+// texels each way.
+inline bool screen_shadow_screen_shaped(double w, double h, bool stereo, double eyeW, double eyeH) {
+    const double perEyeW = stereo ? w / 2 : w;
+    if (eyeW > 0 && eyeH > 0) return perEyeW >= eyeW / 2 && h >= eyeH / 2;
+    return perEyeW >= 64 && h >= 64;
+}
+
 // The resample (kScreenShadowShader's arithmetic): a texel of ours at (u, v) in [0, 1] -> where it reads ACE's map.
 // Each focus view's NDC maps into its eye's as centre + box x focus NDC; a stereo map's halves each through their own
 // eye's box. `ux`, `uy` (the live periphery): the share of ACE's map in use (0: all of it).

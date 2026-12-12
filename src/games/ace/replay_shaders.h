@@ -77,10 +77,12 @@ float4 row(uint r) {
         v = float4(v.x * halfExtent.x, v.y * halfExtent.y, v.z, v.w - v.x * ox - v.y * oy);
     if (i == R_HALF && v.z != 0) v.z = focusSize.x;  // eyeHalfWidthPixels (a float, as ACE writes it; 0 in per-eye lists)
     // Bindless indices the game's -> ours (R2b tile lists, R2c previous-frame colour): entityTilesIndex (row 0.x),
-    // entityTilesIndexRight (112.y), the screen-space map indices (rows 76, 77). Unused pairs never match.
+    // entityTilesIndexRight (112.y), the screen-space map indices (rows 76, 77). An unused pair's from is 0xffffffff
+    // and is skipped: ACE writes -1 for a map it has off, which matched it and became bindless 0 (index_remap.h).
     const uint from[8] = {from0.x, from0.y, from0.z, from0.w, from1.x, from1.y, from1.z, from1.w};
     const uint to[8] = {to0.x, to0.y, to0.z, to0.w, to1.x, to1.y, to1.z, to1.w};
     [unroll] for (uint k = 0; k < 8; ++k) {
+        if (from[k] == 0xffffffff) continue;
         if (remap && i == 0 && asuint(v.x) == from[k]) v.x = asfloat(to[k]);
         if (remap && i == R_HALF && asuint(v.y) == from[k]) v.y = asfloat(to[k]);
         if (remap && (i == R_MAPS || i == R_MAPS + 1)) {

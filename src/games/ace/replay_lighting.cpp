@@ -1848,6 +1848,23 @@ void sss_take_info(const uint32_t (&u)[8]) {
         name = debug_name(it->second.first.Get());
         viewFormat = it->second.second.Format;
     }
+    if (!screen_shadow_screen_shaped(w, h, stereo, ew, eh)) {  // (ACE's 1x1 placeholder: its shadows off)
+        if (idx != focus.sssAceIndex || w != focus.sssSkipW || h != focus.sssSkipH)
+            logf(
+                "replay focus: screen-space shadow: ACE's map is %s %ux%u, not a screen map (an eye %gx%g); the focus "
+                "views keep ACE's index %u",
+                name.c_str(), w, h, ew, eh, idx);
+        focus.sssSkipW = w;
+        focus.sssSkipH = h;
+        retire(focus.sssMap.Get());
+        focus.sssMap.Reset();
+        focus.sssReady = false;
+        focus.sssW = focus.sssH = 0;
+        focus.sssAceIndex = idx;
+        sss_write_views();  // (a null UAV again: the probe binds it)
+        return;
+    }
+    focus.sssSkipW = focus.sssSkipH = 0;
     const DXGI_FORMAT format = sss_storable(viewFormat) ? viewFormat : DXGI_FORMAT_R16G16B16A16_FLOAT;
     if (focus.sssMap && w == focus.sssW && h == focus.sssH && stereo == focus.sssStereo && format == focus.sssFormat) {
         focus.sssAceIndex = idx;
