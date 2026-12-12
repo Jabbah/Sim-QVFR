@@ -60,3 +60,5 @@ size_t simqvfr_slot_CreatePipelineState(void) { return SLOT(ID3D12Device2Vtbl, C
 size_t simqvfr_slot_CreatePipelineLibrary(void) { return SLOT(ID3D12Device1Vtbl, CreatePipelineLibrary); }
 size_t simqvfr_slot_LoadGraphicsPipeline(void) { return SLOT(ID3D12PipelineLibraryVtbl, LoadGraphicsPipeline); }
 size_t simqvfr_slot_LoadPipeline(void) { return SLOT(ID3D12PipelineLibrary1Vtbl, LoadPipeline); }
+size_t simqvfr_slot_CreateComputePipelineState(void) { return SLOT(ID3D12DeviceVtbl, CreateComputePipelineState); }
+size_t simqvfr_slot_LoadComputePipeline(void) { return SLOT(ID3D12PipelineLibraryVtbl, LoadComputePipeline); }

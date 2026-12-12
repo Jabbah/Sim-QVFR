@@ -59,6 +59,7 @@ struct PassChecked {
 };
 std::vector<PassChecked> passesChecked;
 bool passLayoutLogged[32] = {};
+bool lastRemembered = false;  // the last failure was (or, in tests, would have been) remembered for the exe
 // The root signatures that matched the scene layout (lock-free reads: SetGraphicsRootDescriptorTable(18) asks).
 constexpr int kSceneRoots = 8;
 std::atomic<ID3D12RootSignature*> sceneRoots[kSceneRoots] = {};
@@ -102,7 +103,8 @@ void record(int id, bool ok, const std::string& why, bool remember) {
     } else {
         logf("ace fingerprint: %s FAILED (%s)%s: the API path is off, the game renders as without Sim-QVFR",
              ace_fp::name(id), why.c_str(), forcedHere ? " [forced: ace_fingerprint_fail]" : "");
-        if (remember && !forcedHere && !verified && !testing && !exeSha.empty()) {
+        lastRemembered = remember && !forcedHere && !verified;
+        if (lastRemembered && !testing && !exeSha.empty()) {
             const std::wstring value = std::to_wstring(ace_fp::kRevision) + L" " +
                                        std::wstring(ace_fp::name(id), ace_fp::name(id) + strlen(ace_fp::name(id)));
             const std::wstring key(exeSha.begin(), exeSha.end());
@@ -320,7 +322,9 @@ bool ace_fingerprint_scene_root(ID3D12RootSignature* root) {
     return false;
 }
 
-bool ace_fingerprint_pass(int kind, ID3D12RootSignature* root) {
+namespace {
+// ace_fingerprint_pass; with `name_kind`, a mismatch first reads the pipeline's name again (a stale label is no failure).
+bool pass_check(int& kind, ID3D12RootSignature* root, int (*name_kind)(void*), void* ctx) {
     if (!ace_fingerprints_open())
         return false;
     if (!root || ace_fp::pass_expectations(kind).empty())
@@ -349,18 +353,47 @@ bool ace_fingerprint_pass(int kind, ID3D12RootSignature* root) {
                  kind, static_cast<void*>(root));
         }
     } else if (why = ace_fp::pass_mismatch(kind, it->second); !why.empty()) {
+        const int named = name_kind ? name_kind(ctx) : kind;
+        if (named != kind) {
+            logf(
+                "ace fingerprint: pass_layout: the pipeline labelled pass kind %d is now named as kind %d (the game "
+                "made another pipeline at a freed one's address; %s): the label is dropped, not a failure",
+                kind, named, why.c_str());
+            ReleaseSRWLockExclusive(&lock);
+            kind = named;
+            return pass_check(kind, root, nullptr, nullptr);
+        }
         ok = trusted_anyway(ace_fp::kPassLayout, "pass kind " + std::to_string(kind) + ": " + why);
     }
+    // A kind that passed earlier in this launch and fails now: the game made a pipeline or root signature again, which
+    // says nothing about the build. The API path goes off for this launch only.
+    const bool passedBefore = !ok && std::any_of(passesChecked.begin(), passesChecked.end(),
+                                                 [&](const PassChecked& p) { return p.kind == kind && p.ok; });
     passesChecked.push_back({root, kind, ok});
     if (ok && it != layouts.end() && kind >= 0 && kind < 32 && !passLayoutLogged[kind]) {
         passLayoutLogged[kind] = true;
         logf("ace fingerprint: pass_layout OK for pass kind %d (root signature %p, %zu parameters)", kind,
              static_cast<void*>(root), it->second.params.size());
     }
-    if (!ok)
-        record(ace_fp::kPassLayout, false, "pass kind " + std::to_string(kind) + ": " + why, true);
+    if (!ok) {
+        record(ace_fp::kPassLayout, false, "pass kind " + std::to_string(kind) + ": " + why, !passedBefore);
+        if (passedBefore && forced != ace_fp::kPassLayout)
+            logf(
+                "ace fingerprint: pass_layout: pass kind %d passed earlier in this launch: this failure is not "
+                "remembered for the exe (the API path is off for this launch only)",
+                kind);
+    }
     ReleaseSRWLockExclusive(&lock);
     return ok && ace_fingerprints_open();
+}
+}  // namespace
+
+bool ace_fingerprint_pass(int kind, ID3D12RootSignature* root) {
+    return pass_check(kind, root, nullptr, nullptr);
+}
+
+bool ace_fingerprint_pass_labelled(int& kind, ID3D12RootSignature* root, int (*name_kind)(void* ctx), void* ctx) {
+    return pass_check(kind, root, name_kind, ctx);
 }
 
 void ace_fingerprint_log_root(ID3D12RootSignature* root, const char* label) {
@@ -452,6 +485,7 @@ void ace_fingerprints_reset_for_tests(bool verifiedBuild, int forcedId) {
     for (auto& slot : sceneRoots)
         slot.store(nullptr);
     noticeDue.store(false);
+    lastRemembered = false;
     record(ace_fp::kExe, forcedId != ace_fp::kExe, "test", false);
     record(ace_fp::kStereoFlag, forcedId != ace_fp::kStereoFlag, "test", false);
     ReleaseSRWLockExclusive(&lock);
@@ -462,6 +496,13 @@ void ace_fingerprints_open_for_tests() {
     AcquireSRWLockExclusive(&lock);
     record(ace_fp::kSceneRootSignature, true, "test", false);
     ReleaseSRWLockExclusive(&lock);
+}
+
+bool ace_fingerprints_last_failure_remembered_for_tests() {
+    AcquireSRWLockShared(&lock);
+    const bool remembered = lastRemembered;
+    ReleaseSRWLockShared(&lock);
+    return remembered;
 }
 
 }  // namespace simqvfr

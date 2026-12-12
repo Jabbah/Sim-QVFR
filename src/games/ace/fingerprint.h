@@ -237,6 +237,43 @@ inline std::vector<Expect> pass_expectations(int kind) {
     }
 }
 
+// The pass kind (replay_probe.cpp pso_kind) of a pipeline by its debug name; 0 for none of them.
+inline int pass_kind_of_name(const wchar_t* name) {
+    if (!name || !name[0]) return 0;
+    static const struct {
+        const wchar_t* name;
+        int kind;
+    } kNames[] = {{L"tileFrustums", 1},
+                  {L"tiledCulling", 2},
+                  {L"volumetricFogLightInjection", 3},
+                  {L"volumetricFogScatter", 4},
+                  {L"normalReconstructionViewSpace", 5},
+                  {L"deferredShadows", 6},
+                  {L"oitComposite", 7},
+                  {L"atmosphericScatteringUpscaling", 8},
+                  {L"tonemap", 9},
+                  {L"fxaa", 10},
+                  {L"gaussianBlur3x3Float4", 11},
+                  {L"VelocityAndDepthPacking", 12},
+                  {L"contrastAdaptiveSharpen", 13},
+                  {L"resolveDepthCompute", 14},
+                  {L"resolveDepthVelocityCompute", 15},
+                  {L"atmosphericScattering", 17},
+                  {L"histogram", 18},
+                  {L"histogramAverage", 19},
+                  {L"gaussianBlur3x3Float3", 20},
+                  {L"veilLumaDownsample", 21},
+                  {L"veilDownsample", 22},
+                  {L"veilUpsample", 23},
+                  {L"hiZGeneration", 24},
+                  {L"InstanceVisibilityInstanceCull", 25},
+                  {L"InstanceVisibilityInstanceCullForDirectionalShadowDepth", 26},
+                  {L"InstanceVisibilityFinalizeDrawCommands", 27}};
+    for (const auto& n : kNames)
+        if (std::wcscmp(name, n.name) == 0) return n.kind;
+    return std::wcsncmp(name, L"vrAntialiasing", 14) == 0 ? 16 : 0;  // (its variants by MSAA level)
+}
+
 // "" when pass `kind`'s root signature `l` takes what the replays bind on it, else what differs.
 inline std::string pass_mismatch(int kind, const RootLayout& l) {
     for (const Expect& e : pass_expectations(kind))

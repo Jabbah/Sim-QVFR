@@ -111,6 +111,9 @@ struct ReplayFocusSettings {
     bool recordTiming = false;    // replay_record_timing=1 (diagnostic): where the CPU time recording the focus scene
                                   // replays goes (lock wait, work under the lock, setup, re-emission, its sky checks,
                                   // Close), logged every 900 frames at debug level ("replay record:")
+    bool barrierTrace = false;    // ace_replay_barrier_trace=1 (diagnostic): the shadow and tiles steps' depth barriers,
+                                  // our MSAA depth resolve made again and pipeline kind labels dropped or found stale
+                                  // ("replay trace:")
     uint32_t constDump = 0;       // replay_const_dump: dump frames of ACE's raw root-1 constants (replay_const_dump.cpp)
     uint64_t constDumpFirst = 3600;  // replay_const_dump_first: the first of them
     int diagMode = 0;            // replay_diag value (2: our MSAA refraction source only before samples 1, 3, ...)
