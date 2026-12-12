@@ -139,11 +139,10 @@ bool composer_start(XrSession session, const Chain& source) {
         std::lock_guard guard(quad.mutex);
         device = quad.device;
         queue = quad.queue;
-        composer.eyeW = quad.nativeW;
-        composer.eyeH = quad.nativeH;
-        // Each eye within the runtime's largest view, the pair side by side within its largest swapchain image.
-        composer.eyeW = std::min(composer.eyeW, output_eye_max_width(quad.maxW, quad.maxSwapW));
-        composer.eyeH = std::min(composer.eyeH, output_eye_max_height(quad.maxH, quad.maxSwapH));
+        // Both eyes side by side within the runtime's largest image; with wmr fixed output each within its largest
+        // view, the pair within its largest swapchain image (quad/output_density.h).
+        composer.eyeW = output_composer_eye_width(quad.nativeW, quad.maxW, quad.maxSwapW, experiment.fixedOutput);
+        composer.eyeH = output_composer_eye_height(quad.nativeH, quad.maxH, quad.maxSwapH, experiment.fixedOutput);
     }
     if (!device || !queue) {
         composer_fail("not a D3D12 session");

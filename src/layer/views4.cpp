@@ -43,13 +43,6 @@ XrExtent2Di views4_output_extent(const OutputDensity& d) {
 }
 
 void views4_output_chain(OutputDensity& d, bool slicesAllowed) {
-    d.slices = slicesAllowed && output_eyes_in_slices(quad.nativeW, quad.maxSwapW);
-    d.cap = output_density_cap(quad.nativeW, quad.nativeH, quad.maxW, quad.maxH, quad.maxSwapW, quad.maxSwapH,
-                               experiment.outputDensityMax.load(std::memory_order_relaxed), d.slices);
-    if (d.vramCap >= 1)
-        d.cap = std::min(d.cap, d.vramCap);
-    if (experiment.fixedOutput)
-        d.cap = 1;  // wmr fixed output: the output image at the native eye, whatever the focus views' density
     // The launch focus density: the focus views' size against the native eye over the box's share of the FOV.
     const Views4Layout& launch = experiment.views4Layout;
     double density = 1;
@@ -57,33 +50,36 @@ void views4_output_chain(OutputDensity& d, bool slicesAllowed) {
         density = std::max(density, launch.focus / experiment.focusFraction);
     if (experiment.focus_y() > 0)
         density = std::max(density, launch.focusHeight / experiment.focus_y());
-    const double want = std::clamp(std::max(density, d.target), 1.0, d.cap);
-    d.chainScale = output_chain_scale(want, d.cap);
-    d.eyeW = static_cast<uint32_t>(output_density_pixels(quad.nativeW, d.chainScale, 1, 0));
-    d.eyeH = static_cast<uint32_t>(output_density_pixels(quad.nativeH, d.chainScale, 1, 0));
-    // Each eye within the runtime's largest view; side by side, the pair within the largest swapchain image
-    // (quad/output_density.h).
-    const uint32_t eyeMaxW = output_eye_max_width(quad.maxW, quad.maxSwapW, d.slices);
-    const uint32_t eyeMaxH = output_eye_max_height(quad.maxH, quad.maxSwapH);
-    d.eyeW = std::min(d.eyeW, eyeMaxW);
-    d.eyeH = std::min(d.eyeH, eyeMaxH);
+    // wmr fixed output: the cap at the native eye, whatever the focus views' density.
+    const OutputChainSize s =
+        output_chain_size(quad.nativeW, quad.nativeH, quad.maxW, quad.maxH,
+                          experiment.outputDensityMax.load(std::memory_order_relaxed), d.vramCap, density, d.target,
+                          slicesAllowed, experiment.fixedOutput);
+    d.slices = s.slices;
+    d.cap = s.cap;
+    d.chainScale = s.chainScale;
+    d.eyeW = s.eyeW;
+    d.eyeH = s.eyeH;
     const FixedOutputChain fixed =
         fixed_output_chain(quad.nativeW, quad.nativeH, quad.maxSwapW, quad.maxSwapH, slicesAllowed);
-    if (experiment.fixedOutput && fixed.eyeW && fixed.eyeH) {  // exactly the recommended eye, never cut to a cap
+    const bool fixedEye = experiment.fixedOutput && fixed.eyeW && fixed.eyeH;
+    if (fixedEye) {  // exactly the recommended eye, never cut to a cap
         d.eyeW = fixed.eyeW;
         d.eyeH = fixed.eyeH;
         d.slices = fixed.slices;
     }
     if (d.wanted <= 0)  // the first chain: the launch density until a composition measures it
-        d.target = output_density_next(want, 1, d.cap);
+        d.target = output_density_next(s.want, 1, d.cap);
     d.scale = std::min(d.target, d.chainScale);
     logf(
-        "output size: eye %ux%u (%.0f%% of the native %ux%u), per-eye cap %ux%u (the runtime's largest view %ux%u), "
-        "chain %ux%u%s within the swapchain limit %ux%u (%s)",
-        d.eyeW, d.eyeH, d.chainScale * 100, quad.nativeW, quad.nativeH, eyeMaxW, eyeMaxH, quad.maxW, quad.maxH,
-        d.slices ? d.eyeW : 2 * d.eyeW, d.eyeH, d.slices ? " x 2 slices" : " side by side",
-        output_texture_max(quad.maxSwapW), output_texture_max(quad.maxSwapH),
-        quad.maxSwapW ? "the runtime's largest swapchain image" : "the D3D texture limit");
+        "output size: eye %ux%u (%.0f%% of the native %ux%u), chain %ux%u%s; %s (the runtime's largest image %ux%u, "
+        "largest swapchain image %ux%u)",
+        d.eyeW, d.eyeH, d.chainScale * 100, quad.nativeW, quad.nativeH, d.slices ? d.eyeW : 2 * d.eyeW, d.eyeH,
+        d.slices ? " x 2 slices" : " side by side",
+        fixedEye ? "wmr fixed output: the recommended eye, not capped"
+        : s.slices ? "each eye at most the runtime's largest image (a slice each)"
+                   : "each eye at most half the runtime's largest image (both side by side)",
+        quad.maxW, quad.maxH, quad.maxSwapW, quad.maxSwapH);
     if (experiment.fixedOutput)
         logf(
             "wmr fixed output: the output at the runtime's recommended %ux%u per eye from the first frame, the same "
@@ -94,7 +90,7 @@ void views4_output_chain(OutputDensity& d, bool slicesAllowed) {
 }
 
 void views4_output_density(OutputDensity& d, const char* who) {
-    d.cap = output_density_cap(quad.nativeW, quad.nativeH, quad.maxW, quad.maxH, quad.maxSwapW, quad.maxSwapH,
+    d.cap = output_density_cap(quad.nativeW, quad.nativeH, quad.maxW, quad.maxH,
                                experiment.outputDensityMax.load(std::memory_order_relaxed), d.slices);
     if (d.vramCap >= 1)
         d.cap = std::min(d.cap, d.vramCap);

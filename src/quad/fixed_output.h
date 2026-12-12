@@ -26,6 +26,13 @@ inline bool fixed_output_on(int setting, bool wmr) {
     return setting == 1 || (setting == kFixedOutputAuto && wmr);
 }
 
+// Whether fixed output will be on once the session is made, told before it (the game asks its view sizes first):
+// fixed_output_on, unless focus_layer stays on (on WMR it goes off at xrCreateSession unless `focusLayerWmr`).
+inline bool fixed_output_planned(int setting, bool wmr, bool focusLayer, bool focusLayerWmr) {
+    const bool focusLayerKept = focusLayer && (!wmr || focusLayerWmr);
+    return fixed_output_on(setting, wmr) && !focusLayerKept;
+}
+
 // The output chain's eye with a fixed output: the native eye itself (`nativeW` x `nativeH`), side by side, or in two
 // slices where the D3D11 chain may (`slicesAllowed`) and two don't fit across the largest swapchain image. `fits`:
 // the chain can be that size at all (else it is made as asked, and the runtime may refuse it: logged).
@@ -41,7 +48,7 @@ inline FixedOutputChain fixed_output_chain(uint32_t nativeW, uint32_t nativeH, u
     c.eyeH = nativeH;
     c.slices = slicesAllowed && output_eyes_in_slices(nativeW, maxSwapW);
     const uint64_t across = c.slices ? nativeW : 2ull * nativeW;
-    c.fits = nativeW && nativeH && across <= output_texture_max(maxSwapW) && nativeH <= output_texture_max(maxSwapH);
+    c.fits = nativeW && nativeH && across <= output_image_max(maxSwapW) && nativeH <= output_image_max(maxSwapH);
     return c;
 }
 

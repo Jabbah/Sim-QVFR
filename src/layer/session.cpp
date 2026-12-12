@@ -100,6 +100,17 @@ static void runtime_swapchain_max(XrInstance instance, XrSystemId system, uint32
     height = properties.graphicsProperties.maxSwapchainImageHeight;
 }
 
+// The runtime's name (xrGetInstanceProperties), "" when it doesn't say.
+static std::string runtime_name(XrInstance instance) {
+    XrInstanceProperties properties{XR_TYPE_INSTANCE_PROPERTIES};
+    PFN_xrVoidFunction function = nullptr;
+    const bool known = next.GetInstanceProcAddr &&
+                       XR_SUCCEEDED(next.GetInstanceProcAddr(instance, "xrGetInstanceProperties", &function)) &&
+                       function &&
+                       XR_SUCCEEDED(reinterpret_cast<PFN_xrGetInstanceProperties>(function)(instance, &properties));
+    return known ? properties.runtimeName : "";
+}
+
 XrResult XRAPI_CALL layerEnumerateViewConfigurationViews(XrInstance instance, XrSystemId system,
                                                          XrViewConfigurationType type, uint32_t capacity,
                                                          uint32_t* countOutput, XrViewConfigurationView* views) {
@@ -161,13 +172,24 @@ XrResult XRAPI_CALL layerEnumerateViewConfigurationViews(XrInstance instance, Xr
              !layout.secondViewRoom ? ""
              : layout.secondViewBeside ? " (the outer view's shape: room for a focus view beside its eye)"
                                        : " (twice each way: room for a focus view beside its eye)");
-    if (XR_SUCCEEDED(r) && views && countOutput && (experiment.eyeScale != 1.0 || experiment.views4))
+    const bool resized = XR_SUCCEEDED(r) && views && countOutput && (experiment.eyeScale != 1.0 || experiment.views4);
+    // wmr fixed output (decided at xrCreateSession, after this): the runtime's largest image rect taken per view, not
+    // halved for ACE's double-wide swapchain (that cut the G2's eyes below recommended). Every other runtime as before.
+    const bool perView = resized && stereo && experiment.wmrFixedOutputSetting != 0 &&
+                         fixed_output_planned(experiment.wmrFixedOutputSetting, runtime_is_wmr(runtime_name(instance)),
+                                              experiment.focusLayer != 0, experiment.focusLayerWmr);
+    if (perView)
+        logf(
+            "wmr fixed output: the views offered within the runtime's largest image %ux%u per view%s, the pair within "
+            "its largest swapchain image %ux%u",
+            views[0].maxImageRectWidth, views[0].maxImageRectHeight, separate ? "" : " (not half of it)", maxSwapW,
+            maxSwapH);
+    if (resized)
         for (uint32_t i = 0; i < *countOutput && i < capacity; ++i) {
-            // Each view within the runtime's largest image rect (a limit per view); ACE's swapchain is double-wide,
-            // so the pair also within the largest swapchain image (a game with separate views: one view per image).
-            const uint32_t maxWidth = separate ? output_view_max(views[i].maxImageRectWidth, maxSwapW)
-                                               : output_eye_max_width(views[i].maxImageRectWidth, maxSwapW);
-            const uint32_t maxHeight = output_eye_max_height(views[i].maxImageRectHeight, maxSwapH);
+            // ACE's swapchain is double-wide, so twice the width must stay within the runtime's maximum (a game with
+            // separate views submits one view per eye); per view with wmr fixed output (quad/output_density.h).
+            const uint32_t maxWidth = output_offer_max_width(views[i].maxImageRectWidth, maxSwapW, !separate, perView);
+            const uint32_t maxHeight = output_offer_max_height(views[i].maxImageRectHeight, maxSwapH, perView);
             const uint32_t maxW = views[i].maxImageRectWidth ? std::max(64u, maxWidth) : UINT32_MAX;
             const uint32_t maxH = views[i].maxImageRectHeight ? std::max(64u, maxHeight) : UINT32_MAX;
             auto wanted = static_cast<uint32_t>(views[i].recommendedImageRectWidth * widthScale);
@@ -218,17 +240,6 @@ XrResult XRAPI_CALL layerEnumerateViewConfigurationViews(XrInstance instance, Xr
         }
     }
     return r;
-}
-
-// The runtime's name (xrGetInstanceProperties), "" when it doesn't say.
-static std::string runtime_name(XrInstance instance) {
-    XrInstanceProperties properties{XR_TYPE_INSTANCE_PROPERTIES};
-    PFN_xrVoidFunction function = nullptr;
-    const bool known = next.GetInstanceProcAddr &&
-                       XR_SUCCEEDED(next.GetInstanceProcAddr(instance, "xrGetInstanceProperties", &function)) &&
-                       function &&
-                       XR_SUCCEEDED(reinterpret_cast<PFN_xrGetInstanceProperties>(function)(instance, &properties));
-    return known ? properties.runtimeName : "";
 }
 
 // focus_layer on Windows Mixed Reality: composed instead for the session. focus_layer submits the game's periphery at
