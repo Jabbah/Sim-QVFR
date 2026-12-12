@@ -60,6 +60,8 @@ simqvfr::ReplayFocusSettings read_switches(const FocusImagesStart& s) {
     f.flagsWidth = read_uint(ini, L"replay_flags_width", 1) != 0;
     f.depthFade = read_uint(ini, L"replay_depth_fade", 1) != 0;
     f.fixation = read_uint(ini, L"replay_fixation", 1) != 0;
+    // Each focus replay right after its own ACE list, reading ACE's buffers as that list did; 0: after the batch.
+    f.interleave = read_uint(ini, L"replay_interleave", 1) != 0;
     f.brightSteps = static_cast<int>(read_uint(ini, L"ace_brightness_steps", 0));
     f.rightAtmo = read_uint(ini, L"replay_right_atmo", 1) != 0;
     f.rightOwn = read_uint(ini, L"replay_right_eye_own", 0) != 0;
@@ -72,6 +74,8 @@ simqvfr::ReplayFocusSettings read_switches(const FocusImagesStart& s) {
     f.maskAb = read_uint(ini, L"replay_mask_ab", 0) != 0 && f.gpuSteps;
     f.recordTiming = read_uint(ini, L"replay_record_timing", 0) != 0;
     f.barrierTrace = read_uint(ini, L"ace_replay_barrier_trace", 0) != 0;
+    f.dredMarks = read_uint(ini, L"dred", 0) != 0;  // (the core reads it too: its DRED report)
+    f.opCensus = read_uint(ini, L"replay_op_census", 0) != 0;
     f.cullProbe = read_uint(ini, L"replay_cull_probe", 0) != 0;
     f.cull = static_cast<int>(read_uint(ini, L"replay_cull", api * 2));
     f.atmosphere = static_cast<int>(read_uint(ini, L"replay_atmosphere", api * 4));
@@ -114,6 +118,9 @@ public:
         // Before the game makes its device and loads its pipelines; the tiles need the pipeline hooks too (their pass
         // labels are dropped where the game makes a pipeline again).
         if (s.mode == 3 && (tiles || tyres)) simqvfr::replay_probe_early_sky((sky && tiles) || tyres);
+        if (s.mode == 3)  // before the game makes its command signatures and buffers
+            simqvfr::ace_amd_diag_early_hooks(read_uint(ini, L"dred", 0) != 0 ||
+                                              read_uint(ini, L"replay_op_census", 0) != 0);
         if (s.mode == 3 && s.dlss) {
             // ACE's own DLSS switches: the share of ACE's x jitter NGX is told, and the eyes at DLAA in every mode.
             const double jitterX = std::clamp(read_uint(ini, L"replay_dlss_jitter_x_percent", 50), 10u, 200u) / 100.0;

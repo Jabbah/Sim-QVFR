@@ -396,6 +396,10 @@ bool ace_fingerprint_pass_labelled(int& kind, ID3D12RootSignature* root, int (*n
 }
 
 void ace_fingerprint_log_root(ID3D12RootSignature* root, const char* label) {
+    const std::string text = ace_fingerprint_root_text(root);
+    logd("ace root signature %p (%s):%s", static_cast<void*>(root), label, text.empty() ? " not read (made before the hook)" : text.c_str());
+}
+std::string ace_fingerprint_root_text(ID3D12RootSignature* root) {
     static const char* const kKinds[] = {"table", "constants", "CBV", "SRV", "UAV"};
     static const char* const kRanges[] = {"SRV", "UAV", "CBV", "sampler"};
     std::string text;
@@ -417,7 +421,7 @@ void ace_fingerprint_log_root(ID3D12RootSignature* root, const char* label) {
             }
         }
     ReleaseSRWLockShared(&lock);
-    logd("ace root signature %p (%s):%s", static_cast<void*>(root), label, text.empty() ? " not read (made before the hook)" : text.c_str());
+    return text;
 }
 void ace_fingerprint_pass_constants(bool ok, const std::string& why) {
     AcquireSRWLockExclusive(&lock);
