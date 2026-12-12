@@ -150,10 +150,11 @@ std::string replay_probe_msaa_note();
 bool replay_probe_start(ID3D12Device* device, int mode, ID3D12CommandQueue* queue = nullptr,
                         const ReplayFocusSettings& focus = {});
 void replay_probe_frame_end();
-// At instance creation (before the game makes its D3D12 device and pipelines): the sky patch's hooks (pipeline creation,
-// pipeline-library loads, constant-buffer views) on D3D12's shared device vtable, through a throwaway device. The game's
-// pipelines come from its PSO cache before the session; hooks installed at the session see none of them.
-void replay_probe_early_sky();
+// At instance creation (before the game makes its D3D12 device and pipelines): the hooks on pipeline creation,
+// pipeline-library loads and constant-buffer views, on D3D12's shared device vtable, through a throwaway device. The
+// game's pipelines come from its PSO cache before the session; hooks installed at the session see none of them.
+// `skyCbvs`: every constant-buffer view's desc is kept (the sky, tyres); otherwise only checked against our slots.
+void replay_probe_early_sky(bool skyCbvs);
 // [experiment] replay_shader_capture=1: every distinct shader of ACE's pipelines saved (logs\replay\shaders), a diagnostic.
 void replay_shader_capture_enable();
 // At instance creation too: the game's window swap chain is watched from its creation, so its back buffers never enter

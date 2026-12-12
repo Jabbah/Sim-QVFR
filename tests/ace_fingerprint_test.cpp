@@ -327,6 +327,29 @@ int SIM_QVFR_TEST_MAIN() {
                   ace_fp::pass_kind_of_name(L"tiledCullingX") == 0 && ace_fp::pass_kind_of_name(L"") == 0 &&
                   ace_fp::pass_kind_of_name(nullptr) == 0,
               "names: pass kinds by pipeline name (exact; vrAntialiasing by prefix)");
+
+        bool roundTrip = true;
+        for (const auto& n : ace_fp::kPassNames)
+            roundTrip = roundTrip && ace_fp::pass_kind_of_name(ace_fp::pass_name_of_kind(n.kind)) == n.kind;
+        check(roundTrip && std::wstring(ace_fp::pass_name_of_kind(0)) == L"none" &&
+                  std::wstring(ace_fp::pass_name_of_kind(99)) == L"unknown" &&
+                  ace_fp::pass_label(5) == "pass kind 5 (normalReconstructionViewSpace)",
+              "names: every kind's name from the one table maps back to its kind; log labels carry the name");
+    }
+
+    // ---- A failure remembered for the exe (ace-fingerprints.ini) holds only for the revision that found it
+    {
+        wchar_t which[64];
+        const std::wstring now = std::to_wstring(ace_fp::kRevision) + L" pass_layout";
+        check(ace_fp::kRevision >= 5, "remembered: revision 5 or later (4 remembered false pass_layout failures)");
+        check(ace_fp::remembered_this_revision(now.c_str(), which) && std::wstring(which) == L"pass_layout",
+              "remembered: a line of this revision is honoured");
+        check(!ace_fp::remembered_this_revision(L"4 pass_layout", which) &&
+                  !ace_fp::remembered_this_revision(L"3 scene_root_signature", which),
+              "remembered: a line of an older revision (4's false pass_layout failure) is ignored");
+        check(!ace_fp::remembered_this_revision(L"", which) && !ace_fp::remembered_this_revision(nullptr, which) &&
+                  !ace_fp::remembered_this_revision(L"garbage", which),
+              "remembered: an empty or broken line is ignored");
     }
 
     // ---- Where our replays leave a texture (replay_rest.h): never a state its flags don't allow

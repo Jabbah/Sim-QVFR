@@ -211,10 +211,8 @@ bool ace_fingerprints_start(const wchar_t* ini, std::string* why) {
         wchar_t was[128] = {};
         const std::wstring key(sha.begin(), sha.end());
         GetPrivateProfileStringW(L"failed", key.c_str(), L"", was, 128, remembered_path().c_str());
-        int revision = 0;
         wchar_t which[64] = {};
-        if (was[0] && swscanf_s(was, L"%d %63ls", &revision, which, static_cast<unsigned>(std::size(which))) == 2 &&
-            revision == ace_fp::kRevision) {
+        if (ace_fp::remembered_this_revision(was, which)) {
             const int id = ace_fp::parse_forced(which);
             std::string name;  // a fingerprint's name (ASCII): each wide character narrowed on its own
             for (const wchar_t* c = which; *c; ++c)
@@ -348,22 +346,23 @@ bool pass_check(int& kind, ID3D12RootSignature* root, int (*name_kind)(void*), v
     } else if (it == layouts.end()) {
         if (kind >= 0 && kind < 32 && !passLayoutLogged[kind]) {
             passLayoutLogged[kind] = true;
-            logf("ace fingerprint: pass_layout of pass kind %d not checked: its root signature %p was made before the "
-                 "creation hook",
-                 kind, static_cast<void*>(root));
+            logf(
+                "ace fingerprint: pass_layout of %s not checked: its root signature %p was made before the "
+                "creation hook",
+                ace_fp::pass_label(kind).c_str(), static_cast<void*>(root));
         }
     } else if (why = ace_fp::pass_mismatch(kind, it->second); !why.empty()) {
         const int named = name_kind ? name_kind(ctx) : kind;
         if (named != kind) {
             logf(
-                "ace fingerprint: pass_layout: the pipeline labelled pass kind %d is now named as kind %d (the game "
-                "made another pipeline at a freed one's address; %s): the label is dropped, not a failure",
-                kind, named, why.c_str());
+                "ace fingerprint: pass_layout: the pipeline labelled %s is now named as %s (the game made another "
+                "pipeline at a freed one's address; %s): the label is dropped, not a failure",
+                ace_fp::pass_label(kind).c_str(), ace_fp::pass_label(named).c_str(), why.c_str());
             ReleaseSRWLockExclusive(&lock);
             kind = named;
             return pass_check(kind, root, nullptr, nullptr);
         }
-        ok = trusted_anyway(ace_fp::kPassLayout, "pass kind " + std::to_string(kind) + ": " + why);
+        ok = trusted_anyway(ace_fp::kPassLayout, ace_fp::pass_label(kind) + ": " + why);
     }
     // A kind that passed earlier in this launch and fails now: the game made a pipeline or root signature again, which
     // says nothing about the build. The API path goes off for this launch only.
@@ -372,16 +371,16 @@ bool pass_check(int& kind, ID3D12RootSignature* root, int (*name_kind)(void*), v
     passesChecked.push_back({root, kind, ok});
     if (ok && it != layouts.end() && kind >= 0 && kind < 32 && !passLayoutLogged[kind]) {
         passLayoutLogged[kind] = true;
-        logf("ace fingerprint: pass_layout OK for pass kind %d (root signature %p, %zu parameters)", kind,
-             static_cast<void*>(root), it->second.params.size());
+        logf("ace fingerprint: pass_layout OK for %s (root signature %p, %zu parameters)",
+             ace_fp::pass_label(kind).c_str(), static_cast<void*>(root), it->second.params.size());
     }
     if (!ok) {
-        record(ace_fp::kPassLayout, false, "pass kind " + std::to_string(kind) + ": " + why, !passedBefore);
+        record(ace_fp::kPassLayout, false, ace_fp::pass_label(kind) + ": " + why, !passedBefore);
         if (passedBefore && forced != ace_fp::kPassLayout)
             logf(
-                "ace fingerprint: pass_layout: pass kind %d passed earlier in this launch: this failure is not "
-                "remembered for the exe (the API path is off for this launch only)",
-                kind);
+                "ace fingerprint: pass_layout: %s passed earlier in this launch: this failure is not remembered for "
+                "the exe (the API path is off for this launch only)",
+                ace_fp::pass_label(kind).c_str());
     }
     ReleaseSRWLockExclusive(&lock);
     return ok && ace_fingerprints_open();
