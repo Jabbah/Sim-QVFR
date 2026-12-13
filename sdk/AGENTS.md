@@ -175,6 +175,101 @@ pass and switches them in. What each side does:
   remapped: `(a x + b w, c y + d w, z, w)`, with (a, b, c, d) the first vector of the vertex stage's constant buffer
   in slot 13 (`sqvfr::kMultiViewRemapSlot`). View 0 goes to viewport 0, view 1 to viewport 1. So the focus view shares
   its eye's camera: only the projection's scale and offset differ. That is all a twin knows of a focus view.
+- **Another slot** (appended after ABI 1 froze). A game that binds a constant buffer of its own at slot 13 in the
+  passes you double: `sqvfr::multi_view_shaders_slots(host, vertexSlot, pixelSlot)` before
+  `multi_view_shaders_install` makes the twins read their remap from `vertexSlot` instead (any D3D11 slot 0-13 the
+  game's shaders don't declare; a shader that declares it gets no twin). `pixelSlot` is the pixel twins' (below).
+  Refused (false, the log says why) once the service is installed; an older core has no such entry (false: slot 13).
+  Not called: slot 13, every twin as before.
+- **Pixel-position twins** (appended after ABI 1 froze; off by default). A doubled draw whose pixel shader works out a
+  screen or world position from `SV_Position` with the eye's matrices (screen-space effects, deferred decals, soft
+  particles) computes the focus view's pixels at the wrong place. `multi_view_shaders_option(SQVFR_MVS_PIXEL_POSITION_TWINS, 1)`
+  before the game makes its pixel shaders: every pixel shader that reads `SV_Position` carries
+  `sqvfr::kMultiViewPixelPositionTwin`, which reads `SV_Position.xy` moved to where that pixel lies on the eye's
+  screen inside the focus view's rectangle. Bind `sqvfr::MultiViewPixelRemap` (64 bytes;
+  `sqvfr::multi_view_pixel_remap` fills an area from the viewports and edges) in pixel slot 12
+  (`kMultiViewPixelRemapSlot`, or the `pixelSlot` you chose) and swap the twin in for those draws. An older core
+  ignores the option (no twins: `GetPrivateData` finds none).
+- **A device made after the first session** (appended after ABI 1 froze; off by default). The service hooks D3D11's
+  device creation until the first `xrCreateSession`; a game that makes the device it renders with later (Assetto Corsa
+  through OpenComposite) gets that device hooked only at its own session, and its shaders made before then get no
+  twin. `multi_view_shaders_option(SQVFR_MVS_KEEP_DEVICE_HOOKS, 1)` before `multi_view_shaders_install` keeps device
+  creation hooked for the process's life: after the first session a device is hooked from its creation when the
+  game's own code made it (a module in the game's folder that isn't an OpenXR runtime, API layer or OpenVR shim);
+  the runtime's and other tools' devices are left alone (a device made from inside D3D11 itself is judged by its
+  caller on the stack). An older core ignores the option (hooked late, as before).
+- **A device made before the layer loaded** (appended after ABI 1 froze; off by default). A game that makes its device
+  before it starts VR (Assetto Corsa: its device and swap chain, then OpenVR -> OpenComposite -> OpenXR) has no creation
+  to hook. `multi_view_shaders_option(SQVFR_MVS_ADOPT_EXISTING_DEVICE, 1)` (with `SQVFR_MVS_KEEP_DEVICE_HOOKS`) before
+  `multi_view_shaders_install`: the service hooks D3D11's own shader, input layout and texture creation functions, and
+  adopts the game's existing device at the first such call the game's own code makes on it (the same rule: a module in
+  the game's folder that isn't a runtime, layer or OpenVR shim). From then on it is served like a device hooked at its
+  creation; what was made on it before isn't seen. `multi_view_shaders_count(SQVFR_MVS_COUNT_SESSION_DEVICE)` says how
+  the session's device was seen (`SQVFR_MVS_DEVICE_*`). An older core ignores the option.
+- **Room in the game's own targets** (appended after ABI 1 froze; nothing happens until you ask). A mod that draws its
+  focus views into the game's multisampled scene targets beside each eye: `sqvfr::texture_widen(host, &rule)` (a sized
+  `SqvfrTextureWidenRule`: at least `minSamples` samples, exactly `width` x `height` or 0, 0 for the size offered at
+  `views_offered`, any of the `bindAny` bind flags (`0xFFFFFFFF`: any bind flags at all, so a shader-read-only copy the
+  game keeps of a target matches too), one mip and layer) makes every matching texture the game creates
+  from then on `extraWidth` wider and `extraHeight` taller, on the devices the service hooked (so with
+  `SQVFR_MVS_KEEP_DEVICE_HOOKS` and the service installed; refused otherwise, the log says why). The game draws and
+  reads at the size it asked for (its viewports; `Load` at integer pixels doesn't move); with `reportAskedDesc` the
+  texture's `GetDesc` answers that size too, however it is reached (its vtable, or d3d11's `GetDesc` function called
+  directly through a cached pointer: the core hooks the function at the rule's first widened creation; callers that
+  reach it past the vtable are named in the core's log, `SQVFR_MVS_COUNT_GETDESC_*` count them). `sqvfr::texture_widened` gives a texture's asked and real sizes. Textures
+  made before the rule, or on a device not hooked, stay as asked: check the targets you see. Null clears the rule.
+  D3D11 drops a `CopyResource` or `ResolveSubresource` between a widened texture and one of the asked size (the real
+  sizes differ; silently without the debug layer): ask for `SQVFR_D3D11_COPY_RESOURCE`, `_COPY_SUBRESOURCE_REGION`,
+  `_COPY_SUBRESOURCE_REGION1` (observer `copy`, appended 2026-12-07) and `resolve_replace` (with
+  `SQVFR_D3D11_RESOLVE_SUBRESOURCE`) to see them and, returning nonzero, do them yourself on the asked part (the game's
+  call is then not passed on). Not asked, those functions aren't hooked.
+- **Readers of a widened texture's size** (appended after ABI 1 froze; off by default). A shader that asks a
+  multisampled texture its size (`GetDimensions`, DXBC `resinfo`) and scales a coordinate by it reads the widened size.
+  `multi_view_shaders_option(SQVFR_MVS_MS_DIMS_TWINS, 1)` before the game makes its pixel shaders: each such pixel
+  shader carries `sqvfr::kMultiViewMsDimsRegisters` (the texture registers it asks) and its twin
+  `sqvfr::kMultiViewMsDimsTwin`, which answers those sizes from the pixel slot's constant buffer: bind
+  `sqvfr::MultiViewPixelConstants` there (the pixel-position remap's four rows, then one row per texture register,
+  `sqvfr::multi_view_ms_dims`) with the asked size and swap the twin in for that draw.
+- **Shaders made before the service saw the device** (appended after ABI 1 froze; off by default). An adopted device's
+  (or one hooked late) shaders made before that have no twins and no marks, and their bytecode can't be had.
+  `multi_view_shaders_option(SQVFR_MVS_MARK_SEEN, 1)` before the game makes its shaders: every vertex and pixel shader
+  whose creation the service examines carries `sqvfr::kMultiViewShaderSeen` (a UINT 1; never the service's own twins),
+  so a shader without it was made unseen. Such a shader that reads a widened texture's size can't be twinned: change
+  what it reads instead (Assetto Corsa's mod binds an asked-size, per-sample copy of the widened texture for its draw,
+  `src/games/ac/mod_asked_copy.h`). `multi_view_shaders_count(SQVFR_MVS_COUNT_SHADERS_MARKED_SEEN)` counts the marks
+  (0 from an older core, which ignores the option: then treat every shader as seen). With the same option each such
+  shader also carries `sqvfr::kMultiViewShaderIdentity` (appended 2026-12-08; a sized `MultiViewShaderIdentity`: its
+  `hash`, the name the service's log gives it, `sqvfr::multi_view_shader_name`, and `facts`, `kMultiViewFact*`: what a
+  walk of its bytecode found, such as `resinfo` on a multisampled texture in a vertex shader, or a load with a texel
+  offset). An older core leaves it off: `GetPrivateData` fails.
+- **Shader bytecode for offline study** (appended 2026-12-08; a developer's diagnostic, off by default).
+  `multi_view_shaders_option(SQVFR_MVS_DUMP_SHADERS, 1)` before the game makes its shaders: every vertex and pixel
+  shader the service examines is written once to `<captures_dir>\shaders\vs-<hash>.dxbc` / `ps-<hash>.dxbc` (at most
+  4096 a process; `SQVFR_MVS_COUNT_SHADERS_DUMPED` counts them). A game's shaders are its own: keep the files local,
+  never in a repository or a release.
+- **A widened multisampled texture sampled through a Texture2D declaration** (appended 2026-12-08; off by default).
+  A game that binds a multisampled view where its pixel shader declares a plain `Texture2D` and samples it by UV reads
+  it as a 2D texture of the real width: widened, the eye arrives squeezed.
+  `multi_view_shaders_option(SQVFR_MVS_SAMPLE_SCALE_TWINS, 1)` before the game makes its pixel shaders: each pixel shader
+  that samples a `Texture2D` carries `sqvfr::kMultiViewSampleScaleRegisters` (those registers) and its twin
+  `sqvfr::kMultiViewSampleScaleTwin`, which multiplies each such address by its register's row of the pixel slot's
+  buffer: bind `sqvfr::MultiViewPixelConstantsScaled` there, `sqvfr::multi_view_sample_scale` (asked / real) in the
+  widened register's row (every other row stays 1). Exact at texel centres; a gather in the eye's last column reaches
+  the room's first texel. `SQVFR_MVS_COUNT_SAMPLE_SCALE_*` count them.
+- **Which texture registers a shader declares** (appended 2026-12-08; off by default).
+  `multi_view_shaders_option(SQVFR_MVS_SHADER_RESOURCES, 1)` before the game makes its shaders: every vertex and pixel
+  shader the service examines carries `sqvfr::kMultiViewShaderResources` (its declared registers, and which of them are
+  multisampled): a register a shader doesn't declare is never read, whatever is bound there.
+- **What a layout made before the service saw the device holds, measured** (appended 2026-12-08; off by default).
+  D3D11 can't describe a layout, and one made before the device was hooked or adopted carries no
+  `kMultiViewLayoutKind`. `multi_view_shaders_option(SQVFR_MVS_INPUT_ECHO, 1)` before the game makes its vertex shaders:
+  each vertex shader the service examines carries `sqvfr::kMultiViewInputEchoStride` (0: it reads nothing from its
+  layout, so any layout doubles as it is) and, with a stride, its input echo `kMultiViewInputEcho` and the echo's
+  stream-output shader `kMultiViewInputEchoStreamOut`. Bind the echo and that geometry shader with the game's layout,
+  every vertex buffer slot reading one pattern, stream out one point at `StartInstanceLocation` 0, 1 and 65537: three
+  identical vertices mean the shader reads no per-instance data through that layout (double it as it is); differing ones
+  mean it does (draw it for the eye alone, or again for the second view). Put the game's state back after; read the
+  result a frame later. Assetto Corsa's mod does this (`src/games/ac/mod_layout_probe.*`).
 - **Your mod, in each eye pass.** Set two viewports: the eye's outer view and its focus view (`host->view_rect`).
   Bind a 16-byte constant buffer in vertex slot 13 holding `sqvfr::multi_view_remap(outerTan, focusTan)`: the same
   edges you put in the frame record. For each draw, swap the bound vertex shader for its twin (`GetPrivateData` with
@@ -183,8 +278,9 @@ pass and switches them in. What each side does:
     end. Draws go on as the game made them.
   - **Instancing:** make every draw with twice its instances (your `draw_replace` observer: a draw without instances
     becomes an instanced one with 2). Where the bound input layout's kind is `kMultiViewLayoutPerInstance`, bind its
-    `kMultiViewInstancedLayout` twin for the draw. A layout with no kind (made before the service saw the device), a
-    per-instance one with no twin, an indirect draw whose count the GPU writes: draw that draw for the eye alone.
+    `kMultiViewInstancedLayout` twin for the draw. A layout with no kind (made before the service saw the device:
+    measurable with `SQVFR_MVS_INPUT_ECHO`, above), a per-instance one with no twin, an indirect draw whose count the GPU
+    writes: draw that draw for the eye alone.
 - **A shader with no twin** (the log says why, at most eight times: `...: no instanced twin: <reason>`) draws in the
   eye alone: with the game's own shader, its draw lands in viewport 0 only. Count them; a few are normal (full-screen
   passes), many mean this game needs passes of your own.
@@ -338,7 +434,7 @@ default and when it's called. Any method you don't override answers "the core's 
 | **QVFR, a moving box** (eye tracking, per-frame sizes) | The focus box where the player looks | Everything above, plus a frame record per frame: `qvfr_take_frame` fills `SqvfrViews4Frame` with what that frame was drawn with (each eye's outer and focus tangents, the focus camera's turn, the views' sizes), in drawing order; `qvfr_latest_frame` the same without taking it. `qvfr_note_views` gives you the FOV the game renders with. |
 | **QVFR with the views in your own textures** (your own DLSS) | The same four views, for a game that renders each view into a texture of its own and whose mod runs its own DLSS or TAA per view (an OpenVR game through OpenComposite) | `qvfr_separate_views` 1 and `qvfr_focus_own_targets` 1: the core offers the game only the periphery's size (times `qvfr_offer_scale`, when its targets need room beside the eyes it draws), the game draws its two eyes there, and you draw the focus views into textures of your own. At every xrEndFrame `qvfr_views_atlas_rects` hands the core one texture with all four views (the game's eye images copied in, each eye's region of its submitted image in `rects`) and their places in it. `qvfr_focus_dlss` 1 when your mod runs the focus views' upscaler: the headset menu then offers their DLSS mode and preset, handed to you by `qvfr_set_dlss`. `defer_swapchain_destroy` 1 when the game destroys swapchains on another thread than its frames' (OpenComposite games). Appended after ABI 1 froze: set `"minSimQvfr": "2.0.0"` (README section 8). The reference for this hand-off is Sim-QVFR's own ACC adapter (`src/games/acc/adapter.cpp` in Sim-QVFR's source: its API route). Since 2.0.1 ACC no longer uses that route by default: it draws the four views inside ACC's own engine, which changes ACC's code (its `mod.json` declares `patchesGameCode`), and the API route stays only behind the developer key `[experiment] acc_rendering_method=api`. The API route is still the one to copy for a mod that works at the API layer. |
 | **QVFR at the D3D12 level** | The same, for a D3D12 game | See section 2, "D3D12 games": what today's core has, and what you build yourself. |
-| **Live periphery and focus resolution** | Resolution changes while driving, from the headset menu or Auto-fit | Turn on `liveResolution` (section 7). Answer `qvfr_live_resolution` with 1, then apply `qvfr_set_live_layout` each time it's called. The game keeps the size it launched with; you draw into the part the new size needs. Only lowering works live; raising above the launch size waits for the next start. |
+| **Live periphery and focus resolution** | Resolution changes while driving, from the headset menu or Auto-fit | Turn on `liveResolution` (section 7). Answer `qvfr_live_resolution` with 1, then apply `qvfr_set_live_layout` each time it's called. The game keeps the size it launched with; you draw into the part the new size needs. Only lowering works live; raising above the launch size waits for the next start. A game whose eye targets are made once while its focus sizes stay live (its periphery and eye scale apply only at its next start): also answer `qvfr_periphery_next_start` with 1 (appended 2026-12-08; an older core ignores it), and the headset menu says so on its Resolution rows. |
 | **Focus area size and position** | The sharp box's size and offset, changed live | Apply `qvfr_set_live` (the focus box's share of the eye, width and height). |
 | **Eye tracking** | The focus box follows the player's eyes | Aim the focus views from `qvfr_set_gaze` and record each frame (the row above). The core reads the tracker, applies the dead-zone, and makes both eyes' boxes meet where the eyes converge (next row). `wants_gaze` 1 is only for a game without the core's QVFR (`has_qvfr` 0) that follows the gaze itself. |
 | **Convergence** (required for any game with near objects: a cockpit, a dashboard, hands) | Both eyes' focus boxes cover the same thing, near or far: the dash sits in both boxes, not in one eye's and beside the other's | Answer `qvfr_fixation_m` with how far away the player looks, in metres; the core turns both boxes to meet there (eye tracking or fixed). Don't measure it yourself: `sqvfr::Fixation` (`host->fixation_*`) reads your scene depth at the box's centre without stalling and smooths it (D3D11). Start it on the game's device, each frame `request` with your scene depth, the left eye's rectangle in it, the texel and tangents to read at (`qvfr_set_fixation_aim`'s) and your depth terms (`depth = a + b / z`, z in metres; a reversed infinite projection: `a = 0`, `b` = its near plane), then `frame_end`; answer `metres()`. 0 (or no answer) leaves the boxes parallel: correct only at infinity. Check it on rung 4: with the outline on, the dash sits inside both eyes' boxes. "Convergence: the details" below has the thread, the depth formats, `step`, the depth terms of other projections and the log lines to check. |
@@ -469,8 +565,12 @@ covers it; `mod.hpp`'s helpers do that for the ones they wrap.
 | `ini_path`, `log_dir`, `captures_dir`, `core_dir` | The launch's ini (the game's settings copy for this run), the session log's folder, the folder for diagnostic images, and the core's own folder (where the NVIDIA and AMD runtime DLLs it ships sit). Never null. |
 | `mod_setting` | One of your `settings.json` values as text (`sqvfr::setting_on`, `setting_choice`, `setting_float`, `setting_int` wrap it). |
 | `d3d11_hooks_install`, `_uninstall`, `_rescan`, `_bypass`, `_installed`, `_retarget` | The game's D3D11 immediate context observed (the next table). `_installed`: whether hooks are in. `_retarget`: observing moves to another immediate context, for a game whose OpenXR session and renderer use two devices (your `other_targets` observer sees the binds there first). |
-| `multi_view_shaders_*`, `nvapi_*` | The multi-view shader service and NVIDIA's two views per draw (section 2, "Multi-view from the SDK"). `multi_view_shaders_option` and `_count` serve Sim-QVFR's own games' extra twins and counters: leave them. `nvapi_query` says what the device supports (`xyzw` 1 is what the twins need); `nvapi_status_name` turns a status into text for your log. |
+| `multi_view_shaders_*`, `nvapi_*` | The multi-view shader service and NVIDIA's two views per draw (section 2, "Multi-view from the SDK"). `multi_view_shaders_option` and `_count` serve Sim-QVFR's own games' extra twins and counters: leave them. `multi_view_shaders_slots` (appended): the slots the twins read their remap from, before the install. `nvapi_query` says what the device supports (`xyzw` 1 is what the twins need); `nvapi_status_name` turns a status into text for your log. |
 | `view_rect` | Where each of the four views sits in your target (`sqvfr::view_rect`). |
+| `view_rect_in_image` | Appended after ABI 1 froze. Separate views with room beside each eye (`qvfr_separate_views` with the multi-view layout): where each view sits inside its own eye's image, the eye at the top-left and its focus view beside it, at the launch's or the live sizes (`sqvfr::view_rect_in_image`; false for any other layout, or from an older core). |
+| `compare_regions` | Appended after ABI 1 froze. A diagnostic: two regions of the game's D3D11 textures (any of its colour formats, MSAA resolved, B resampled to A's size) compared without stalling, one line in the session log a few frames later: the best alignment, the brightness ratio, the cell median ratio and the share of cells that differ beyond it (`sqvfr::compare_regions`; call it with no texture once a frame while compares wait, `sqvfr::compare_regions_poll`). |
+| `compare_result`, `save_region` | Appended after ABI 1 froze. `compare_result`: a compare's numbers back to the mod (`sqvfr::compare_result`, a sized `SqvfrCompareResult`: alignment, brightness, cell median, differing share, and each region's luminance mean and 10th/50th/90th percentiles), the oldest per tag, so the mod can log its own verdict. `save_region`: a developer's diagnostic, never on by default: a region of a game texture as a PNG in the captures folder, at most 1024 pixels, without stalling (`sqvfr::save_region`; written at a later poll, the log names the file). Both false from an older core. |
+| `texture_widen`, `texture_widened` | Appended after ABI 1 froze. The game's multisampled targets of one size made wider at their creation (section 2, "Room in the game's own targets"); a texture's asked and real sizes. Both false from an older core. |
 | `gpu_load_latest` | The GPU's load in percent: its busiest engine and this game's share (`valid` 0 before the second sample). |
 | `hang_watch_on_fire` | Your function called when the hang watch fires, before its dump. |
 | `eye_off` | The player's one eye off (the `eyeOff` feature): -1 both on, 0 the left off, 1 the right. |
@@ -875,8 +975,271 @@ The workflow:
   - the box swims or doubles: the eyes' boxes aren't converged (the core does this when you report the views it gives);
   - one eye wrong or swapped: the eye index of the pass;
   - flicker: a resource shared between the focus view and the eye, written by one and read by the other.
+  - frame generation: the generated frames wobble, smear or double: section 11.
 
-## 11. When working on this as an agent
+## 11. Frame generation: common bugs and fixes
+
+Bugs we hit while bringing Sim-QVFR's frame generation to our own games (Le Mans Ultimate, ACC, AC EVO, ATS/ETS2),
+so you can skip them. Each one lists what the player sees, the log line or debug tint that shows it, the cause, the
+fix, and the field of the frame generation interface it touches (section 5's "Frame generation" row; `mod_api.h`'s
+`SqvfrFramegenCaps` and `SqvfrFramegenView` have every field in full). Some fixes are in the core, not in a mod: they
+are here so you know the symptom isn't yours to chase. We add to this list as we find more.
+
+### Your tools
+
+Put these under `[experiment]` in `sim-qvfr.ini` beside the launcher:
+
+| Key | What it does |
+| --- | --- |
+| `framegen_debug=1` | Tints generated frames by what the warp did with each pixel (the table below). |
+| `framegen_debug=2` | Shows the push itself as colour (red across, green up and down). |
+| `framegen_capture=1` | **Ctrl+Alt+F** saves the generated eyes and the real frame beside them, plus the log's numbers. |
+| `framegen_automatic=0` | Fixed 2x: every other frame generated. Use it while you debug; Automatic switches on its own. |
+
+| Tint (`framegen_debug=1`) | Meaning |
+| --- | --- |
+| green | moved along your vectors (normal) |
+| red | suppressed: the warp couldn't settle on a source, so the real frame's pixel is shown (looks doubled) |
+| cyan | held by the colour check: the source didn't match the real frame, so the real frame's pixel is kept |
+| magenta | an edge: two surfaces in one vector texel, each moved with its own push |
+| blue | a gap behind a moving object, filled from the background (the forward splat) |
+| yellow | held as reactive (particles) or as the game's UI |
+
+The log line to read first, once per window (ACC, a clean run):
+
+```text
+framegen: extrapolation: 900 eyes warped (900 in the output chain itself, 900 with the focus view's own vectors in its
+box), 0 copied (no vectors of their frame); of the pixels counted (every 16th) 30.0% moved, 0.0% suppressed (the
+unwarped pixel), 9.2% at an edge (two surfaces, each moved with its own push), 0.0% held by the colour check (900 eyes
+checked against the real frame before), 0.0% the game's UI kept (0 eyes with its mask); copy and warp GPU 3.706 ms a slot
+```
+
+**First, is it frame generation at all?** Before chasing a double image or a smear in generated frames, look at the
+same spot with frame generation off. AC EVO's windshield ghost looked like frame generation's doubling, but it was
+the game's own spray depth fade, there with frame generation off too.
+
+`framegen: extrapolation by region ...` splits the same numbers into the focus box, the periphery's middle and the edge
+band, with the size of the push in each: that tells you **where** a problem is.
+
+### Before your first headset run
+
+Most early bugs are a wrong convention. Check each of these in your own log line before you hand the core anything:
+
+- **Direction and units.** `motion` points **to the frame before**, x right and y down, in the view's **render**
+  pixels. A game's vectors in UV units or pointing forward need converting. An upscaler's "MV scale" that isn't 1,1
+  means they aren't in pixels yet.
+- **Full resolution.** Hand vectors at the view's render size. Half-size vectors made car edges visibly low-res in
+  LMU: frame generation should be invisible, so quality comes first.
+- **Jitter.** `jitter` is the jitter the view was drawn at, in the textures' texels, as the **content's** shift. An
+  upscaler's jitter offset is the sample's, so the content moves the other way. A single-pass stereo game may also
+  draw a different jitter than it reports (AC EVO draws half the horizontal jitter and flips the right eye's
+  vertical): measure it, don't assume.
+- **`fresh`.** 1 only when the vectors were made for the frame being submitted. Stale vectors handed as fresh push
+  the picture by the wrong frame's motion; `fresh` 0 makes the core repeat the real frame instead, which is safe.
+- **Other moving objects.** Every moving thing needs its own motion in the vectors (other cars, traffic). An
+  upscaler's vectors usually have it already (AC EVO's DLSS vectors carry other cars' motion); depth-and-camera
+  reprojection alone doesn't.
+- **Depth.** `depthTerms` such that `depth = depthTerms[0] + depthTerms[1] / distance` (a reversed infinite
+  projection: 0 and its near plane). The core uses depth to tell near from far at edges and in the forward splat.
+
+### The image swims or wobbles when you turn your head, even parked
+
+- **See it:** the whole picture judders on head turns, with the car standing still.
+- **Log:** add a head check of your own. ACC's, with the car still:
+  `acc framegen: head check (eye 0, mean px a frame over N frames): at 1.5 m camera 10.0, head 0.46, left 10.46 ...`.
+  The game's vectors moved 10 px, the head pose we read moved 0.46 px, so 10.46 px of head motion was left in. After
+  the fix: `head 9.00, left 2.68`.
+- **Cause:** the head's own motion was never taken out of the vectors (the runtime already reprojects for the head).
+  In ACC it was the **pose**: the game (through OpenComposite) locates its views **twice a frame**, once in its scene
+  space and once in a **VIEW** space. The VIEW-space eyes sit at plus and minus half the IPD with no turn, so the
+  newest pose had no head motion in it.
+- **Fix:** take head motion only from locates in the scene's space: skip any whose space is a VIEW reference space
+  (or whose eyes are at about plus and minus half the IPD with no rotation). Simpler still: hand the game's vectors as
+  they are with `headRemoved` 0, and the core takes a head-only reprojection out of them for you (AC EVO does this
+  with its DLSS vectors).
+- **Field:** `SqvfrFramegenView::headRemoved`; poses from `qvfr_note_views` (called at **every** xrLocateViews).
+
+### The focus box shimmers when your eyes move
+
+- **See it:** fine with a fixed focus box; with eye tracking, the sharp area jitters or swims as the gaze moves.
+- **Log:** a focus check of your own. ACC's after the fix:
+  `acc framegen: focus check ... box moved in 600 frames (by 27.34 px): ... left 0.11 (with the box's move left out
+  27.33)`.
+  The box moved 27 px a frame and only 0.1 px of that leaked into the vectors. Before, all 27 px did.
+- **Cause:** a focus view's vector ends in the **previous** frame's focus render, which was drawn with the previous
+  frame's box. ACC's code placed both ends with this frame's box, so every box move (gaze, convergence) looked like
+  motion.
+- **Fix:** place the "before" end with the box that frame was drawn with (keep your frame records), not today's.
+- **Field:** `framegen_view` for views 2-3; `focusVectors` in `SqvfrFramegenCaps`.
+
+### Car edges fringe, and a sliver tears off near edges, inside the focus box
+
+- **See it:** sharp in the real frame, but a fringe at car edges and a thin wrong sliver (AC EVO: a rear quarter
+  panel) in generated frames, inside the focus box.
+- **Log:** `framegen: extrapolation: 450 eyes warped (... 0 with the focus view's own vectors in its box)`. That 0 is
+  the clue.
+- **Cause:** with no focus vectors, the core warps the focus box with the **periphery's** vectors. At a 20% periphery
+  one vector texel covers 5x5 output pixels: far too coarse for edges you look straight at.
+- **Fix:** hand the focus views' own vectors and depth (your focus upscaler's inputs are usually right there) as views
+  2 and 3, and set `focusVectors` 1. The count in the log then matches the eyes warped.
+- **Field:** `SqvfrFramegenCaps::focusVectors`, `framegen_view(2|3, ...)`.
+
+### Particles, smoke, spray and dust go blocky
+
+- **See it:** solid geometry is clean, but particles and fog turn into blocks in generated frames, in both eyes.
+- **Log:** `framegen: reactive: 0.00% of the counted pixels held as reactive` (or no reactive line at all).
+- **Cause:** transparent effects have no vectors of their own. The warp drags them with the surface behind, in blocks
+  the size of a vector texel.
+- **Fix:** hand a reactive mask: one channel 0-1 over the vectors' texels where the pixels don't move with the
+  vectors. A game with DLSS may have one already (its "bias current colour" mask), but check what it marks first (next
+  bug). Say how to read it with `reactiveBits`: -1 by its value over `framegen_reactive_threshold` (default 0.1), or
+  bit flags (next bug). Left at 0 the core ignores the mask. `framegen_debug=1` tints held pixels yellow.
+- **Field:** `SqvfrFramegenView::reactive`, `reactiveBits` (`reactiveState` on D3D12).
+
+### Dash screens, mirrors and side cameras smear
+
+- **See it:** the car's own screens, mirrors and camera views smear or wobble in generated frames; the world is fine.
+- **Log / tint:** with the mask read by value, `framegen: reactive: ...` holds almost nothing; the screens aren't
+  yellow with `framegen_debug=1`.
+- **Cause:** AC EVO's DLSS bias mask isn't a smoke mask. It is a **binary** flag, 0 or 0xff, that the game sets on its
+  UI-like surfaces (screens, mirrors, camera views). Read as a 0-1 value it was handled as a soft particle mask.
+- **Fix:** look at the mask's values in a capture before you use it. AC EVO's mod declares `reactiveBits` = 0xff, so
+  the core holds the real frame's pixel fully wherever the byte has those bits set. A player can override it with
+  `framegen_reactive_bits` in the ini.
+- **Field:** `SqvfrFramegenView::reactiveBits`.
+
+### The HUD smears or doubles
+
+- **See it:** gauges, text and menus wobble or ghost in generated frames.
+- **Log:** `... 0.0% the game's UI kept (0 eyes with its mask)`.
+- **Cause:** the HUD is drawn over the scene with no vectors of its own, so it gets pushed with the world behind it.
+- **Fix:** hand the game's UI coverage: `uiMask` 1 in the caps and `qvfr_ui_mask` (an R8 texture, 1 minus the UI's
+  coverage, laid out as your views atlas). The core keeps the real frame's pixels where the UI is. Today it needs
+  `qvfr_separate_views`; a per-view mask for other games is planned.
+- **Field:** `SqvfrFramegenCaps::uiMask`, `qvfr_ui_mask`.
+
+### Frame generation never starts: the game waits and ends frames on different threads
+
+- **See it:** the game runs at the full refresh or stutters; nothing is generated.
+- **Log:** `framegen: off (the game waits for frames on another thread than it ends them ...)`, or with the fix:
+  `framegen: split threads: the game waits for frames on thread 47488 and ends them on thread 50776 ...`.
+- **Cause:** some games (ATS/ETS2, AC EVO) call xrWaitFrame on their main thread and xrEndFrame on their render thread.
+  The generated frame has to be sent from the ending thread.
+- **Fix:** in the core: the generated frame goes out on the ending thread and the game's wait is held for it. The
+  late-frame cover is off on split threads. Nothing for your mod to do but know it.
+
+### Automatic 2x never engages, or slots are refused, on split threads
+
+- **See it:** Automatic stays at the full rate while the game struggles, or switches but generated frames are refused.
+- **Log:** `framegen: split threads (the game waits on thread ..., ends on ...)` together with Automatic lines whose
+  CPU need looks far too small.
+- **Cause:** in the core: Automatic measured the game's CPU need as its frame interval minus the time its xrWaitFrame
+  was held. On split threads (AC EVO's GameThread) that hold isn't the render thread's work, so the need came out wrong.
+- **Fix:** in the core: on split threads the need is the larger of the waiting thread's work outside xrWaitFrame and
+  the render thread's xrBeginFrame to xrEndFrame. Nothing for your mod to do.
+
+### Automatic never goes back to the full rate at a low "2x below" setting
+
+- **See it:** with "2x below" set low, Automatic drops to 2x and stays there even when the game could run at the full
+  rate again.
+- **Log:** no `framegen automatic: 2x -> full rate` line after the game's load drops.
+- **Cause:** in the core: the way back always asked for the full refresh plus the headroom, whatever "2x below" was.
+- **Fix:** in the core: it returns when the full rate's predicted share is at least "2x below" times (1 + headroom),
+  and keeps the old rule when that product is 100% or more. Log:
+  `framegen automatic: 2x -> full rate (why: the full rate's predicted share ...)`.
+
+### Hitches when you click a headset menu slider
+
+- **See it:** a short freeze each time a frame generation setting changes in the headset menu.
+- **Log:** many full live re-applies in a row, one per click.
+- **Cause:** in the core: every ini write re-applied everything (the focus box, the API path), even when only a frame
+  generation key changed.
+- **Fix:** in the core: it compares the keys that changed and re-applies only frame generation, and menu writes wait
+  500 ms for the last click. Log: `live: frame generation's keys only (...)`. Your own settings should do the same:
+  apply only what changed (section 7's settings are re-read once a second, never per draw).
+
+### Interpolation drops half the frames on some headsets
+
+- **See it:** with interpolation (instead of extrapolation), judder, even though the GPU is on time.
+- **Log:** missed or discarded frames at 20-35 a second, against 3-8 with extrapolation (Pimax, with the core's own
+  swapchain).
+- **Cause:** not pinned down yet. It isn't the swapchain (the core's own one does it too) or GPU time.
+- **Fix:** use extrapolation (the default). Nothing for your mod to do.
+
+### An A/B test's timer freezes when slots run late
+
+- **See it:** during an A/B test the timer stops and no "test invalid" notice shows, although slots are late.
+- **Cause:** in the core: the timer only advanced on generated frames, so with every slot missed it never moved.
+- **Fix:** in the core: it ticks on missed slots too. If the timer stops, check the log's `missed` count.
+
+### The overlay says frame generation is off, but the log says it runs
+
+- **See it:** the performance overlay shows the plain frame rate and "pacing", while frames are being generated.
+- **Log:** `framegen: real 450, generated 450, missed 0 ...` every window.
+- **Cause:** a core bug: frame generation timed itself with the overlay's clock, which isn't set when the overlay's
+  CPU timing is off (plain-eyes games), so its times read 0. Fixed in the core (its own clock).
+- **Fix:** none for you. While you develop, trust the log's `framegen: real ..., generated ...` line.
+
+### Traffic, mirrors and close objects double: vectors with only the camera's motion
+
+- **See it:** the road and scenery are clean, but other vehicles, the mirrors' content and close objects double;
+  with `framegen_debug=1` they show cyan (held by the colour check).
+- **Log:** ATS: `per-vehicle vectors: views with them 0`.
+- **Cause:** the vectors came from the game's TAA reprojection, which only knows the camera's motion. Anything that
+  moves on its own has no motion in them.
+- **Fix:** give movers their own vectors. ATS's mod decodes each vertex shader's clip-matrix rows (from its DXBC),
+  matches draws from one frame to the next, and draws the moving ones again into a vector target with this frame's
+  and the last frame's matrices. Optical flow is no substitute here: too coarse, and it smears.
+- **Field:** `SqvfrFramegenView::motion` (what goes into it).
+
+### The frame rate halves and frame generation looks off: heavy work on the render thread
+
+- **See it:** with your per-object vectors on, the game drops to half the refresh and nothing seems generated.
+- **Log:** `framegen: real ..., generated 0 ... missed 450`, and your own CPU line (ATS: `CPU a frame ... 8.287 ms
+  analysing`).
+- **Cause:** ATS's mod matched same-mesh draws pairwise (O(n^2)) on the game's render thread, so the game missed
+  every slot.
+- **Fix:** do per-draw analysis on a thread of your own; skip meshes drawn more than 8 times a view (foliage,
+  instanced props); cap how many draws you re-draw a frame. Log your own cost per frame, so you see it.
+
+### Traffic doubles: a decoded flag that is never set
+
+- **See it:** other vehicles double, while the world around them is clean.
+- **Log:** ATS logs its vectors by distance band, with the share of pixels whose TAA history was dropped:
+  `scs framegen: the eyes' vectors by distance ... history dropped 0.00%` in every band and every window.
+- **Cause:** we decoded the game's TAA flag from the wrong bit. The flag we read was another field, set on 0.00% of
+  pixels. On the right bit, the player's own cab (under 2 m) reads 100% and the roadside 0.3-0.5%.
+- **Fix:** when you decode anything of the game's (a flag, a stencil bit, an ID), log its share by distance band
+  before you rely on it. 0% everywhere or 100% everywhere means the wrong bit.
+
+### Strips beside window frames and mirrors at speed (red and cyan)
+
+- **See it:** at speed, red or cyan tinted strips (or doubling with debug off) right beside still cockpit parts: the
+  window frame, the mirrors, the A-pillars.
+- **Log:** `framegen: extrapolation by region` shows the edge band's suppressed and colour-held shares rising with
+  speed, with pushes over 100 px there.
+- **Cause:** disocclusion. The world slides out from behind a still part of the car. The warp looks backwards along
+  the vectors for each pixel's source, and there is none there in the real frame, so it can't settle (more steps
+  change nothing). The colour check then fires falsely: that pixel was hidden behind the frame before.
+- **Fix:** in the core: big pushes in the periphery (8 px or more) go through a forward splat, which moves each
+  pixel to where it goes and fills the gaps from the farther surface (tinted blue). Its log line:
+  `framegen: the forward splat: ...`; `framegen_splat=0` turns it off to compare. Your part: correct depth, since
+  the splat tells near from far by it. (Fix in testing.)
+
+### Periphery doubling on trees and fences, and growing ovals on the road
+
+- **See it:** thin objects (trees, fences, posts) doubled in the periphery; sometimes an untinted oval on the road
+  ahead that grows and shrinks.
+- **Log / tint:** cyan and magenta on the doubled objects, no red. The ovals are untinted.
+- **Cause:** in the core, three things: the colour check was too strict for a low-resolution periphery's shimmer, so
+  it held the real frame's pixel in the old place (cyan); edges blended thin objects at both their spots, since one
+  vector texel covers 5x5 output pixels at a 20% periphery (magenta); and a hard "still" cutoff (pushes under 0.05
+  px shown as is) drew a visible border around the nearly still middle of the view: the oval.
+- **Fix:** in the core (confirmed in the headset in LMU): a colour check that allows the neighbours' range, a
+  colour-guided edge blend, and a still cutoff of 0.01 px. Nothing for your mod. A very low periphery makes doubling
+  more likely: its vectors are coarse.
+
+## 12. When working on this as an agent
 
 - Follow sections 2 and 6 strictly. If a feature seems to need a code patch, stop and say so before writing one.
 - Keep public files free of game internals (section 2, "Never").

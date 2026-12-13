@@ -35,6 +35,7 @@
 #include "fingerprint.h"
 #include "fingerprint_gate.h"
 #include "replay_mirror.h"
+#include "shader_names.h"
 
 extern "C" size_t simqvfr_slot_SetPipelineState(void);
 extern "C" size_t simqvfr_slot_CreateConstantBufferView(void);
@@ -1746,21 +1747,28 @@ bool shader_declares(const D3D12_SHADER_BYTECODE& bc, const char* name) {
     }
     return false;
 }
-// DXIL keeps names inside its bitcode (not as plain text): the sky's pixel shader is known by its container digest
-// (DXBC header bytes 4..19; ACE's sky material, from a PIX capture), the plain name only as a fallback.
-bool is_sky_shader(const D3D12_SHADER_BYTECODE& bc) {
-    static const uint8_t kSkyDigest[16] = {0x24, 0xec, 0x19, 0x36, 0x9f, 0xad, 0x25, 0x4a,
-                                           0xf6, 0x76, 0x8c, 0xb8, 0x33, 0xf9, 0xce, 0xe2};
-    if (bc.pShaderBytecode && bc.BytecodeLength >= 20) {
-        __try {
-            const uint8_t* p = static_cast<const uint8_t*>(bc.pShaderBytecode);
-            if (std::memcmp(p, "DXBC", 4) == 0 && std::memcmp(p + 4, kSkyDigest, 16) == 0)
-                return true;
-        } __except (EXCEPTION_EXECUTE_HANDLER) {
-            return false;
-        }
+// Which rule knows the sky's pixel shader: 0.9's container digest and a plain NUL-ended name as before; a later DXIL
+// build keeps the name as a bitcode metadata string (shader_names.h).
+enum class SkyRule { none, digest, dxbcName, dxilName };
+SkyRule sky_shader_rule(const D3D12_SHADER_BYTECODE& bc, uint32_t& part, uint32_t& hash) {
+    part = 0;
+    hash = 0;
+    if (!bc.pShaderBytecode || bc.BytecodeLength < 20 || bc.BytecodeLength > (64u << 20)) return SkyRule::none;
+    SkyRule rule = SkyRule::none;
+    __try {
+        const uint8_t* p = static_cast<const uint8_t*>(bc.pShaderBytecode);
+        if (ace_names::sky_digest_09(p, bc.BytecodeLength))
+            rule = SkyRule::digest;
+        else if (shader_declares(bc, "cbSky"))
+            rule = SkyRule::dxbcName;
+        else if (ace_names::dxil_declares_name(p, bc.BytecodeLength, "cbSky", &part))
+            rule = SkyRule::dxilName;
+        if (rule != SkyRule::none)  // for the log, to match replay_shader_capture's dump
+            hash = ace_names::shader_hash(p, bc.BytecodeLength);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return SkyRule::none;
     }
-    return shader_declares(bc, "cbSky");
+    return rule;
 }
 void count_pipeline() {
     static std::atomic<uint64_t> seen{0};
@@ -1805,14 +1813,33 @@ void note_sky_pso(ID3D12PipelineState* pso, const D3D12_SHADER_BYTECODE& ps) {
     const int was = drop_kind_label(pso);
     ReleaseSRWLockExclusive(&focus.psoLock);
     trace_label_dropped(pso, was, "graphics");
-    if (!is_sky_shader(ps))
+    constexpr uint64_t kSkyMissAfter = 300;  // ACE makes a few hundred pipelines before the first track frame
+    static std::atomic<bool> skySeen{false};
+    static std::atomic<uint64_t> graphicsSeen{0};
+    uint32_t part = 0, hash = 0;
+    const SkyRule rule = sky_shader_rule(ps, part, hash);
+    const uint64_t seen = graphicsSeen.fetch_add(1) + 1;
+    if (rule == SkyRule::none) {
+        if (seen == kSkyMissAfter && !skySeen.load())
+            logf(
+                "replay focus: sky: no sky pipeline among %llu pipelines (0.9 digest and the cbSky name both missed): "
+                "the focus sky and the right-eye sky match are off",
+                static_cast<unsigned long long>(seen));
         return;
+    }
     AcquireSRWLockExclusive(&focus.psoLock);
-    const bool first = focus.skyPsos.empty();
     focus.skyPsos.insert(pso);
     ReleaseSRWLockExclusive(&focus.psoLock);
-    if (first)
-        logd("replay focus: sky: the sky's pipeline seen (its pixel shader declares cbSky)");
+    if (!skySeen.exchange(true)) {
+        char why[40];
+        if (rule == SkyRule::digest)
+            std::snprintf(why, sizeof(why), "0.9 digest");
+        else if (rule == SkyRule::dxbcName)
+            std::snprintf(why, sizeof(why), "name cbSky (DXBC)");
+        else
+            std::snprintf(why, sizeof(why), "name cbSky in part %.4s", reinterpret_cast<const char*>(&part));
+        logf("replay focus: sky: the sky's pipeline seen (rule: %s, ps %08x)", why, hash);
+    }
 }
 // ACE's tyre pipelines, by the vertex shader's signatures (plain text in the container; the cbuffer name
 // bindlessVehicleTyres sits in bitcode): a skinned scene vertex shader (BONEWEIGHTS, MATERIALID, SV_Position) that takes
@@ -1921,7 +1948,7 @@ HRESULT STDMETHODCALLTYPE libStreamHook(ID3D12PipelineLibrary1* lib, LPCWSTR nam
 }
 // A pipeline-state stream's subobjects, walked as the runtime reads them: each starts pointer-aligned with its type (a
 // 32-bit enum), its struct follows at that struct's own alignment. (Testing every 8 bytes for the VS / PS type, as
-// before, took other subobjects' data for shaders: the guarded faults in is_sky_shader, 13-22 a session.) An unknown
+// before, took other subobjects' data for shaders: the guarded faults in sky_shader_rule, 13-22 a session.) An unknown
 // type ends the walk: its size isn't known, so nothing after it can be found.
 bool stream_shaders(const D3D12_PIPELINE_STATE_STREAM_DESC* desc, D3D12_SHADER_BYTECODE& vs, D3D12_SHADER_BYTECODE& ps,
                     D3D12_SHADER_BYTECODE* cs = nullptr) {
@@ -3700,6 +3727,7 @@ ReplayProbeStats replay_probe_take_stats() {
     s.tileReplays = focus.tileReplays.exchange(0);
     s.fogReplays = focus.fogReplays.exchange(0);
     s.shadowReplays = focus.shadowReplays.exchange(0);
+    s.screenShadowResamples = focus.sssReplays.exchange(0);
     s.monoReplays = focus.monoReplays.exchange(0);
     s.oitReplays = focus.oitReplays.exchange(0);
     s.atmoReplays = focus.atmoReplays.exchange(0);
@@ -4131,14 +4159,15 @@ void replay_probe_frame_end() {
         logf(
             "replay focus: window %llu, per frame: stereo lists replayed %.2f (executed %.2f), draws %.0f; tile "
             "replays "
-            "%.2f, fog replays %.2f, shadow replays %.2f, per-eye lists %.2f, OIT composites %.2f, atmosphere %.2f, "
+            "%.2f, fog replays %.2f, shadow replays %.2f, screen shadow %.2f, per-eye lists %.2f, OIT composites %.2f, "
+            "atmosphere %.2f, "
             "post %.2f, refraction %.2f, sky draws %.2f, focus DLSS %.2f (game's %.2f), focus MSAA AA %.2f, ACE's "
             "compute left out %.2f; recording the replays "
             "%.3f ms, recording hooks %.3f ms, the game's own recording of those lists %.3f ms (CPU)",
             static_cast<unsigned long long>(window), s.listsReplayed / n, s.focusReplays / n, s.drawsReplayed / n,
-            s.tileReplays / n, s.fogReplays / n, s.shadowReplays / n, s.monoReplays / n, s.oitReplays / n,
-            s.atmoReplays / n, s.postReplays / n, s.blurReplays / n, s.skyPatches / n, s.dlssEvaluations / n,
-            gameDlss / n, static_cast<double>(focus.aaReplays.exchange(0)) / n,
+            s.tileReplays / n, s.fogReplays / n, s.shadowReplays / n, s.screenShadowResamples / n, s.monoReplays / n,
+            s.oitReplays / n, s.atmoReplays / n, s.postReplays / n, s.blurReplays / n, s.skyPatches / n,
+            s.dlssEvaluations / n, gameDlss / n, static_cast<double>(focus.aaReplays.exchange(0)) / n,
             static_cast<double>(computeLeftOut.exchange(0)) / n, s.replayMs / n, s.hookMs / n, s.gameMs / n);
         {  // Each focus feature's state: on (settings), made and running (ready), or off after a failure (broken).
             AcquireSRWLockShared(&focus.lock);
@@ -4146,14 +4175,16 @@ void replay_probe_frame_end() {
                 return !on ? "off" : broken ? "BROKEN" : ready ? "ready" : "not ready";
             };
             const ReplayFocusSettings& f = focus.settings;
-            char line[640];
+            char line[704];
             std::snprintf(
                 line, sizeof(line),
-                "replay focus: features: tiles %s, fog %s, shadow %s, atmosphere %s, sky %s, OIT/transparents "
+                "replay focus: features: tiles %s, fog %s, shadow %s, screen shadow %s, atmosphere %s, sky %s, "
+                "OIT/transparents "
                 "%s, refraction %s, resolve %s, post %s, focus DLSS %s, depth fade %s, mirror %s, culling %s "
                 "(mode %d, this window %s)",
                 st(f.tiles, focus.tilesReady, focus.tilesBroken), st(f.fog != 0, focus.fogReady, focus.fogBroken),
                 st(f.shadows != 0, focus.shadowReady, focus.shadowBroken),
+                st(f.screenShadow != 0, focus.sssReady, focus.sssBroken),
                 st(f.atmosphere != 0, focus.atmoReady, focus.atmoBroken), st(f.sky, true, focus.skyBroken),
                 f.transparents ? "on" : "off", st(f.transparents != 0, focus.blurReady, focus.blurBroken),
                 st(true, focus.resolveReady, focus.resolveBroken), st(f.post, focus.postReady, focus.postBroken),
