@@ -890,7 +890,23 @@ size_t adopt_heap_records() {
         } else {
             ++it;
         }
-    std::erase_if(focus.srvNewest, [](const auto& v) { return in_game_heap(v.second); });
+    // A resource whose newest record was one of those: its newest record still off the heap is kept from eviction
+    // instead, as if the heap had been known when they were made.
+    std::unordered_map<ID3D12Resource*, std::pair<uint64_t, SIZE_T>> unprotected;  // (record number, handle)
+    for (auto it = focus.srvNewest.begin(); it != focus.srvNewest.end();)
+        if (in_game_heap(it->second)) {
+            unprotected.emplace(it->first, std::pair<uint64_t, SIZE_T>{0, 0});
+            it = focus.srvNewest.erase(it);
+        } else {
+            ++it;
+        }
+    for (const auto& [handle, number] : focus.srvOffNumber)
+        if (const auto rec = focus.srvInfo.find(handle); rec != focus.srvInfo.end())
+            if (const auto u = unprotected.find(rec->second.first.Get());
+                u != unprotected.end() && number > u->second.first)
+                u->second = {number, handle};
+    for (const auto& [resource, newest] : unprotected)
+        if (newest.second) focus.srvNewest[resource] = newest.second;
     return n;
 }
 
