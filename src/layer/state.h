@@ -353,6 +353,15 @@ struct LiveSettings {
     int objectDetail = 100;  // [experiment] object_detail, percent (a game with GameFeatures::objectDetail)
     int sharpen = 0;         // [quad] sharpen_percent, percent (a game with GameFeatures::sharpening); 0 off
     int textureMatch = 0;    // [quad] periphery_texture_match, percent (GameFeatures::peripheryTextureMatch); 0 off
+    // [quad] periphery_detail_lower and periphery_detail_mips as mip levels (GameFeatures::peripheryTextureDetail); 0 off
+    float peripheryDetail = 0;
+    // [experiment] ace_multiview_flags_width and ace_multiview_oit_composite (dev A/B keys, live, 1 by default): the
+    // multi-view service's rain switches (mv12::set_rain_switches); 0 restores the behaviour before them.
+    bool mvFlagsWidth = true, mvOitComposite = true;
+    bool mvFlagsEyesGame = true;  // [experiment] ace_multiview_flags_eyes_game (mv12::set_flags_eyes_game)
+    // [experiment] ace_multiview_ghost_probe / _ghost_bisect / _flags_whole_clear / _flags_two_viewports (dev keys,
+    // live, 0 by default): the spray ghost's diagnostics and candidate fixes (mv12::set_ghost_probe, ...).
+    bool mvGhostProbe = false, mvGhostBisect = false, mvFlagsWholeClear = false, mvFlagsTwoVp = false;
     ColorGrade color;        // [quad] color_correction and its values (a game with GameFeatures::sharpening)
     CarLighting carLight;    // [quad] car_light and its values (a game with GameFeatures::carLighting)
     int outputDensityMax = 400;  // [quad] output_density_max, percent of the native eye (100: composed at native size)
@@ -710,6 +719,12 @@ struct V4D3D11 {
     // their chains were made with (UINT32_MAX: none since the chain was made).
     uint32_t outLast = UINT32_MAX, focusLast = UINT32_MAX;
     int64_t outFormat = 0, focusFormat = 0;
+    // wmr fixed output on this path (views4_d3d11.cpp v4d3d11_fixed_upscale; issue 32): the views last submitted on our
+    // chain (composed or the game's eyes enlarged), sent again when a frame has neither, so the runtime never gets the
+    // game's chain after ours; and the frames each way, for the log.
+    XrCompositionLayerProjectionView fixedLast[2] = {};
+    bool fixedLastValid = false;
+    uint64_t fixedUpscaled = 0, fixedResubmitted = 0, fixedGameChain = 0;
     // ... and the last composition's outer views' tangents (EyeComposition::outerTan) and its frame (endFrames): the
     // extrapolation's motion map takes the outer views' vectors through them.
     float fgOuterTan[2][4] = {};

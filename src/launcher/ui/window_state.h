@@ -87,12 +87,16 @@ enum Ctl {
     kOsdOn, kOsdYaw, kOsdPitch, kOsdSize, kOsdPanel,
     // Its style ([osd] style) and look to show ([osd] look_to_show, look_to_show_dim); the clock's own ([clock]).
     kOsdCompact, kLookToShow, kLookDim, kClockLook, kClockLookDim,
+    // The regulator's gauges beside the overlay ([osd] regulator_gauges; a game with a GPU regulator).
+    kRegGauges,
     // The clock ([clock], Headset pane).
     kClockOn, kClockYaw, kClockPitch, kClockSize, kClockPanel, kClock24,
     // Sharpening ([quad] sharpen_percent, Resolution pane).
     kSharpen,
     // Periphery texture match ([quad] periphery_texture_match, Resolution pane; ACE).
     kTextureMatch,
+    // Lower periphery texture detail ([quad] periphery_detail_lower, periphery_detail_mips; Resolution pane, ACE).
+    kDetailLower, kDetailMips,
     // The GPU regulator ([regulator], Foveation card; a game with GameFeatures::gpuRegulator): the two switches (Focus
     // density, Periphery), the GPU time over which it lowers them and under which it raises them, the frames before a 1% step down and before a 1% step up.
     kRegFocus, kRegPeriphery, kRegRequireGpuBusy, kRegDecrease, kRegIncrease, kRegLowerFrames, kRegRaiseFrames,
@@ -130,8 +134,9 @@ enum Ctl {
     kCpuIsolateMain,
     // The same card's Turbo mode ([cpu] turbo, layer/turbo.h).
     kTurbo,
-    // The Picture tab's Frame generation card (LMU; layer/framegen.h): on, Automatic or Fixed 2x, Automatic's kick-in and
-    // headroom ([experiment] framegen, framegen_automatic, framegen_auto_below_percent, framegen_auto_headroom_percent).
+    // The Picture tab's Frame generation card (GameFeatures::frameGen; layer/framegen.h): on, Automatic or Fixed 2x,
+    // Automatic's kick-in and headroom ([experiment] framegen, framegen_automatic, framegen_auto_below_percent,
+    // framegen_auto_headroom_percent).
     kOwnFg, kOwnFgAuto, kOwnFgBelow, kOwnFgHeadroom,
     // The About pane's update check (update_check.h): the start-up switch, Check now, Download, and the action bar's badge.
     kUpdateCheck, kUpdateNow, kUpdateDownload, kUpdateBadge, kUpdateInstall,
@@ -191,7 +196,7 @@ enum Ctl {
     // (kModRemove0 + its index).
     kSettings, kModsOpenFolder, kModRemove0, kModRemoveLast = kModRemove0 + 7,
     // The Settings panel's System tray switches ([launcher] close_to_tray, tray_on_game_start; tray.cpp).
-    kCloseToTray, kTrayOnGameStart, kFocusLayerToggle,
+    kCloseToTray, kTrayOnGameStart, kFocusLayerToggle, kAceFourViews,
     // Settings > Streaming (pane_streaming.cpp): its Open… in the Settings panel, then the panel's controls ([mirror]:
     // enabled, window, spout, eye, fov, feed_width, unorm_srgb).
     kStreamingOpen, kStreamOn, kStreamWindow, kStreamSpout, kStreamEye, kStreamFov, kStreamFeed, kStreamColor,
@@ -331,7 +336,7 @@ inline constexpr UINT kCaptureMs = 30;
 // The hotkeys' names, in HotkeyAction's order.
 inline constexpr const wchar_t* kHotkeyLabels[kHotkeyActions] = {
     I18N(L"Open or close"), I18N(L"Up"),          I18N(L"Down"),        I18N(L"Left"),         I18N(L"Right"),
-    I18N(L"Overlay"),       I18N(L"Helmet visor"), I18N(L"CPU capture"), I18N(L"Frame capture"), I18N(L"QVFR on / off, to compare"),
+    I18N(L"Overlay"),       I18N(L"Helmet visor"), I18N(L"CPU capture"), I18N(L"Frame capture"), I18N(L"QVFR on or off, to compare"),
     I18N(L"Clock")};
 
 struct Hit {
@@ -817,6 +822,14 @@ struct OwnHelpOnly {
     OwnHelpOnly(const OwnHelpOnly&) = delete;
     OwnHelpOnly& operator=(const OwnHelpOnly&) = delete;
 };
+// While one is alive (a mod's row, inside OwnHelpOnly), its label `label` gets an ⓘ showing `tip` (settings.json
+// "tooltip"), as Sim-QVFR's own labels show their help; an empty `tip` gives none. Both must outlive it.
+struct OwnTip {
+    OwnTip(const std::wstring& label, const std::wstring& tip);
+    ~OwnTip();
+    OwnTip(const OwnTip&) = delete;
+    OwnTip& operator=(const OwnTip&) = delete;
+};
 const wchar_t* help_for(const std::wstring& label);
 // shell.cpp: `text` cut to `w` in `style` with an ellipsis when it doesn't fit.
 std::wstring fit(const std::wstring& text, const t::TypeStyle& style, float w);
@@ -850,6 +863,8 @@ std::wstring friendly_layer(const std::string& name, const std::wstring& manifes
 std::wstring limited_text(const std::wstring& reason);
 // overview.cpp: a session's time ("2026-11-12 14:35") as the launcher shows it ("12 Nov, 14:35").
 std::wstring short_time(const std::wstring& time);
+// overview.cpp: a session's time, stint and length ("14 Dec, 16:21, stint 2, 9 min"; `last`: "… (last)").
+std::wstring session_when(const SessionRecord& r, bool last);
 void edit_launcher_layers(const std::function<void(LauncherLayers&)>& change);
 void toggle_layer(int i);
 void move_layer(int i, int step);
@@ -936,6 +951,8 @@ bool mod_game_card(Card& card);
 bool shown_game_issue_target(ModIssueTarget& target, bool& community);
 // A game a mod adds whose mod the core takes (its offline verdict isn't refused): it gets a tab by default.
 bool mod_game_approved(const games::GameInfo& game);
+// A game a mod adds whose mod is still in the mods list (mod_catalog.h mod_listed): false once the mod is removed.
+bool mod_game_listed(const games::GameInfo& game);
 // A mod covering the shown game says "experimental": true in its mod.json (pane_mods.cpp).
 bool shown_game_experimental();
 // The external-start card's buttons (kImplicitAction; card.h ImplicitAction), pane_games.cpp.
@@ -973,7 +990,8 @@ std::wstring streaming_summary();
 // choice made, a control used.
 float lmu_game_page(float x, float y, float w, bool draw);
 bool lmu_game_shown();
-// A game with Sim-QVFR's own frame generation shown (LMU, ACE: the Picture tab's card, pane_games.cpp own_fg_card).
+// A game with Sim-QVFR's own frame generation shown (GameFeatures::frameGen: LMU, ACE, Assetto Corsa; the Picture tab's
+// card, pane_games.cpp own_fg_card).
 bool own_fg_game_shown();
 void lmu_game_refresh();
 bool lmu_game_ctl(Ctl id);

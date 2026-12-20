@@ -3,6 +3,9 @@
 #include <mutex>
 #include <vector>
 
+#include "engine/d3d12_multiview.h"
+#include "engine/upscale_service.h"
+#include "engine/vectors_service.h"
 #include "games/qvfr_off.h"
 #include "log.h"
 #include "probe/cpu_load.h"
@@ -22,6 +25,8 @@ namespace simqvfr::layer {
 
 XrResult XRAPI_CALL layerEndFrame(XrSession session, const XrFrameEndInfo* info) {
     turbo_frame_ended();
+    simqvfr::vectors::frame_ended();  // the vector helper's frame boundary (a view's consecutive calls)
+    simqvfr::upscale::frame_ended();  // the upscaler service's: the jitter's phase, live settings, a view's history
     if (experiment.views4 || experiment.measure)
         gpu_watch_frame();
     deferred_destroys_frame_thread(GetCurrentThreadId());
@@ -51,6 +56,7 @@ XrResult XRAPI_CALL layerEndFrame(XrSession session, const XrFrameEndInfo* info)
             report_cpu_times();
     }
     live_reload();
+    size_sweep_tick();  // (after the ini's own changes: a step stands until the next)
     return r;
 }
 
@@ -64,6 +70,22 @@ XrResult end_frame(XrSession session, const XrFrameEndInfo* frameInfo) {
     }
     XrFrameEndInfo withMenu{};
     std::vector<const XrCompositionLayerBaseHeader*> menuLayers;
+    // The image the game submits (its projection views): the multi-view service traces its final pass back from it.
+    if (frameInfo && mv12::running()) {
+        mv12::SubmittedView views[2];
+        uint32_t n = 0;
+        for (uint32_t i = 0; i < frameInfo->layerCount && !n; ++i) {
+            const XrCompositionLayerBaseHeader* layer = frameInfo->layers[i];
+            if (!layer || layer->type != XR_TYPE_COMPOSITION_LAYER_PROJECTION) continue;
+            auto* proj = reinterpret_cast<const XrCompositionLayerProjection*>(layer);
+            for (uint32_t v = 0; v < proj->viewCount && v < 2; ++v) {
+                const XrSwapchainSubImage& sub = proj->views[v].subImage;
+                views[n++] = {static_cast<const void*>(sub.swapchain), sub.imageRect.offset.x, sub.imageRect.offset.y,
+                              sub.imageRect.extent.width, sub.imageRect.extent.height};
+            }
+        }
+        mv12::submitted(views, n);
+    }
     hang_watch_stage("overlay and menu: before");
     const XrFrameEndInfo* info;
     {

@@ -12,9 +12,11 @@
 #include "probe/frame_parts.h"
 #include "dev_build.h"
 #include "engine/dlss_settings.h"
+#include "engine/fsr_upscale.h"
 #include "engine/ngx_dlss.h"
 #include "engine/nvapi_gpus.h"
 #include "engine/nr_settings.h"
+#include "engine/upscale_service.h"
 #include "games/adapter.h"
 #include "games/game.h"
 #include "ini_put.h"
@@ -85,6 +87,7 @@ MenuLaunch menu_launch_sizes() {
     // The pages and rows its features give (menu_features.h), then this run's own below.
     menu_game_features(m, features, game && game->qvfr_periphery_next_start());
     m.textureMatch = features.peripheryTextureMatch && experiment.replayCompose;  // ACE's API path
+    m.textureDetail = features.peripheryTextureDetail;  // (the multi-view service applies it where a mod opted in)
     if (const char* why = m.showcase ? stock_refusal() : nullptr)
         m.stockBlocked.assign(why, why + std::strlen(why));
     m.carLighting = features.carLighting && experiment.views4;  // night cars: QVFR's multi-view path
@@ -330,37 +333,30 @@ void menu_open(int64_t now) {
             }
         }
         const games::GameFeatures features = game_features();
-        // Sim-QVFR's own DLSS: a game with it, in QVFR on the multi-view path (the room beside each eye), in a build
-        // with the NGX SDK.
-        // The SCS games: their QVFR in the D3D11 layer (layerMultiView), the focus view beside the corner.
-        menu.model.launch.ownDlss = features.sideLoadedDlss &&
-                                    ((experiment.views4 && experiment.views4Layout.secondViewRoom) ||
-                                     features.layerMultiView) &&
-                                    ngx::built_in();
-        menu.model.launch.dlssInGameChain = menu.model.launch.ownDlss && games::dlss_in_game_chain(features);
-        // Sim-QVFR's own frame generation (layer/framegen.h: LMU, ACE): its section on the Perf. Enhancers page while a
-        // launch with it on runs, and the refresh to show the kick-in as fps.
-        menu.model.launch.ownFg = experiment.framegen && game && game->info() &&
-                                  (std::strcmp(game->info()->id, "lmu") == 0 || std::strcmp(game->info()->id, "ace") == 0);
+        // Sim-QVFR's own DLSS (a game with it, in QVFR on the multi-view path, a build with the NGX SDK; the SCS games
+        // in the D3D11 layer), or the upscaler service's for a game a mod brings: layer/menu_features.h.
+        {
+            MenuDlssInputs dl;
+            dl.views4Room = experiment.views4 && experiment.views4Layout.secondViewRoom;
+            dl.ngxBuilt = ngx::built_in();
+            dl.fsrBuilt = fsr::built_in();
+            dl.servicePage = simqvfr::upscale::page_offered();
+            dl.lmuFsr = !live.ini.empty() && GetPrivateProfileIntW(L"experiment", L"lmu_fsr", 0, live.ini.c_str()) != 0;
+            dl.rtx = nvapi::two_views_gpu() != nullptr;
+            dl.sharpeningAtLaunch = experiment.textureSharpeningAtLaunch;
+            menu_dlss_flags(menu.model.launch, features, dl);
+        }
+        // Sim-QVFR's own frame generation (layer/framegen.h; GameFeatures::frameGen: LMU, ACE, Assetto Corsa): its section
+        // on the Perf. Enhancers page while a launch with it on runs, and the refresh to show the kick-in as fps.
+        menu.model.launch.ownFg = experiment.framegen && game && game->info() && game->info()->features.frameGen;
         menu.model.launch.refreshHz = framegen_refresh_hz();
         {  // why it waits (the SCS games: the game's TAA missing), in the player's language
             const wchar_t* waiting = menu.model.launch.ownDlss ? game->qvfr_dlss_waiting() : nullptr;
             menu.model.dlssWaiting = waiting ? lang::tr(waiting) : std::wstring();
         }
-        menu.model.launch.sharpeningReady = menu.model.launch.ownDlss && experiment.textureSharpeningAtLaunch;
-        // AMD FSR in DLSS's place: the Upscaler row. The SCS games offer it to every player (their DLSS and FSR run in
-        // the game's TAA chain alike); LMU as an experiment ([experiment] lmu_fsr=1, games/lmu/adapter.cpp).
-        menu.model.launch.fsr = menu.model.launch.ownDlss &&
-                                (menu.model.launch.dlssInGameChain ||
-                                 (!live.ini.empty() &&
-                                  GetPrivateProfileIntW(L"experiment", L"lmu_fsr", 0, live.ini.c_str()) != 0));
-        // No NVIDIA RTX card: AMD FSR runs those views (games/lmu/adapter.cpp), the page is FSR's.
-        menu.model.launch.fsrPc = menu.model.launch.ownDlss && nvapi::two_views_gpu() == nullptr;
         // DLSS-NR on those views: with the player's nvngx_dlssnr.dll where [dlss_nr] folder says (Sim-QVFR has none).
-        {
+        {  // (sharpeningReady, fsr, fsrPc and nrPage: menu_dlss_flags above)
             const std::wstring folder = read_nr_settings(live.ini.c_str()).folder;
-            menu.model.launch.nrPage =  // the DLSS-NR page: its settings where the DLL is there, else what it needs
-                menu.model.launch.ownDlss && !menu.model.launch.dlssInGameChain && !menu.model.launch.fsrPc;
             menu.model.launch.ownNr = menu.model.launch.nrPage && !folder.empty() &&
                                       GetFileAttributesW((folder + L"\\nvngx_dlssnr.dll").c_str()) != INVALID_FILE_ATTRIBUTES;
         }
@@ -431,9 +427,12 @@ void menu_press(MenuKey key, int64_t now) {
                      eyeOff = menu.model.launch.eyeOff, carLighting = menu.model.launch.carLighting,
                      corridor = menu.model.launch.focusCorridor, match = menu.model.launch.textureMatch,
                      showcase = menu.model.launch.showcase, layer = menu.model.launch.focusLayer,
+                     detailLower = menu.model.launch.textureDetail,
                      ownDlss = menu.model.launch.ownDlss || menu.model.launch.apiDlss, ownNr = menu.model.launch.ownNr] {
         write_menu_values(ini.c_str(), values, detail, quads, sharpening, eyeOff, carLighting, corridor, match, showcase,
                           layer);
+        if (detailLower)
+            write_texture_detail(ini.c_str(), values);
         if (ownDlss)
             write_dlss_settings(ini.c_str(), values.dlss);
         if (ownNr)
@@ -442,6 +441,8 @@ void menu_press(MenuKey key, int64_t now) {
             const std::wstring target = game_settings_ini(settings);
             write_menu_values(target.c_str(), values, detail, quads, sharpening, eyeOff, carLighting, corridor, match, false,
                               layer);
+            if (detailLower)
+                write_texture_detail(target.c_str(), values);
             if (ownDlss)
                 write_dlss_settings(target.c_str(), values.dlss);
             if (ownNr)

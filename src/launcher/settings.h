@@ -43,6 +43,10 @@ struct Settings {
     // [quad] periphery_texture_match (QVFR, a game with GameFeatures::peripheryTextureMatch: ACE): the periphery's
     // textures as sharp as the focus views', percent of the way; 0 off (live).
     int textureMatch = kPeripheryTextureMatch.def;
+    // [quad] periphery_detail_lower and periphery_detail_mips (a game with GameFeatures::peripheryTextureDetail: ACE's
+    // multi-view path): the eyes' textures this many hundredths of a mip level coarser; off by default (live).
+    bool detailLower = kPeripheryDetailLower.def != 0;
+    int detailMips = kPeripheryDetailMips.def;
     // [quad] color_correction and its values (QVFR, a game with GameFeatures::sharpening; quad/color_grade.h): the
     // headset image's exposure, brightness, contrast and saturation, off (the default) or on (live).
     ColorGrade grade;
@@ -92,8 +96,11 @@ struct Settings {
     // [cpu] turbo (layer/turbo.h): the game's xrWaitFrame returns at once, the runtime's wait beside its CPU work (live).
     bool turbo = kTurbo.def != 0;
     bool focusLayer = kFocusLayer.def != 0;  // [quad] focus_layer_on (Game tab, Composer card; per game)
-    // Sim-QVFR's frame generation (LMU, layer/framegen.h): on (at launch), Automatic (else Fixed 2x), Automatic's kick-in
-    // (percent of the refresh) and headroom (percent); the last three live.
+    // [experiment] ace_multiview (Assetto Corsa EVO's Game tab, Render path card; next launch): its four views drawn in
+    // the game's own pass (true, the default) or by the classic replay (false: written as 0). One value for every game.
+    bool aceFourViews = true;
+    // Sim-QVFR's frame generation (a game with GameFeatures::frameGen, layer/framegen.h): on (at launch), Automatic (else
+    // Fixed 2x), Automatic's kick-in (percent of the refresh) and headroom (percent); the last three live.
     bool ownFg = kFramegenOn.def != 0;
     bool ownFgAuto = kFramegenAutomatic.def != 0;
     int ownFgBelow = kFramegenAutoBelow.def, ownFgHeadroom = kFramegenAutoHeadroom.def;
@@ -167,7 +174,7 @@ constexpr Range range_of(const IniInt& k) { return {k.min, k.max}; }
 inline constexpr Range kOuterRange = range_of(kPeripheryScale), kInnerRange = range_of(kFocusDensity),
     kSizeRange = range_of(kFocusPercent), kFeatherRange = range_of(kFeatherPercent), kCornerRange = range_of(kCornerRadiusPercent),
     kCropRange = range_of(kCropTop), kObjectDetailRange = range_of(kObjectDetail), kSharpenRange = range_of(kSharpenPercent),
-    kTextureMatchRange = range_of(kPeripheryTextureMatch),
+    kTextureMatchRange = range_of(kPeripheryTextureMatch), kDetailMipsRange = range_of(kPeripheryDetailMips),
     kColorExposureRange = range_of(kColorExposure), kColorBrightnessRange = range_of(kColorBrightness),
     kColorContrastRange = range_of(kColorContrast), kColorSaturationRange = range_of(kColorSaturation),
     kCarFillRange = range_of(kCarLightFill), kCarOcclusionRange = range_of(kCarLightOcclusion),
@@ -221,6 +228,22 @@ bool restore_game_settings(const std::wstring& ini, const std::wstring& gameId);
 // Every game without a copy gets one of the ini's settings: after an update, each game starts from the settings the
 // user had, and only changes made for a game from then on are its own. Returns how many were made.
 int seed_game_settings(const std::wstring& ini);
+// Once per game whose DLSS and frame generation switches became its own in a release (Assetto Corsa): both off in its
+// copy (made before from another game's settings) and in the ini when it is the game in use; [launcher]
+// switches_reset_<id>=1 marks it done, written only once every change was written (else tried again at the next start),
+// with switches_reset_<id>_did=<what it turned off> beside it (Assetto Corsa's mod logs it). A new install's ini has the
+// marker (manifest/sim-qvfr.ini). Assetto Corsa's mod counts the player's switches only in settings with the marker, and
+// every run copy holds the game's own switches: its copy's, or off where its copy has none (the launcher's per-game
+// defaults; Content Manager's start: profiles.h own_switches_off_where_missing), never the shown game's.
+struct SwitchesReset {
+    int games = 0;                    // games marked done now (every change written, or nothing to change)
+    std::vector<std::wstring> lines;  // "settings upgrade: ..." lines: one per file changed or failed, one per game
+};
+SwitchesReset reset_new_switches(const std::wstring& ini);
+// Whether a game's reset is still due (a dry run says so).
+bool new_switches_due(const std::wstring& ini);
+// The lines of this process's resets not yet said (the next launch's launch.txt says them), taken once.
+std::vector<std::wstring> take_new_switches_lines();
 // Leaving `fromId` for `toId`: the ini stored as `fromId`'s copy, then `toId`'s loaded (a copy of the ini first if
 // it has none). False if a step failed.
 bool switch_game_settings(const std::wstring& ini, const std::wstring& fromId, const std::wstring& toId);

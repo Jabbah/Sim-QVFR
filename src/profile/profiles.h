@@ -3,9 +3,10 @@
 // launcher; pure ini file work.
 //
 // - The presets (Performance, Balanced, Quality) are built in, a set for each foveated mode, and set only the
-//   resolution: the outer views, the focus density and the focus area's size. They put the pixels in the centre:
-//   low outer views, a dense focus area. Eye tracked, the area follows the eyes and can be small; fixed, it is
-//   larger (the eyes move off the centre) and a little less dense. The rest of the settings stay as they are.
+//   resolution and the focus area's edge: the outer views, the focus density, the focus area's size, its corner
+//   radius and its feather. They put the pixels in the centre: low outer views, a native or denser focus area.
+//   Eye tracked, the area follows the eyes and can be small; fixed, it is larger (the eyes move off the centre)
+//   and at most as dense. The rest of the settings stay as they are.
 // - A saved profile is every key the launcher writes for the picture (the launcher's settings_profile), in
 //   profiles\<name>.ini next to the launcher's ini. Not in one: the panels' places, the hotkeys, the OpenXR
 //   layers and the launcher's own keys.
@@ -33,7 +34,7 @@ struct Profile {
 
 // The presets for eye tracked foveation, or for fixed.
 std::vector<Profile> builtin_profiles(bool eyeTracked);
-// What a preset sets, for the launcher ("Outer 45% · inner 110% · focus 35 × 35%"); empty for a saved profile.
+// What a preset sets, for the launcher ("Periphery 45%, focus density 110%, focus 35 × 35%"); empty for a saved profile.
 std::wstring preset_summary(const Profile& profile);
 
 // <the launcher's ini folder>\profiles.
@@ -86,5 +87,19 @@ bool set_current_profile(const wchar_t* ini, const std::wstring& name);
 // import_profile is false for anything else, or a profile without a valid name or keys.
 std::string export_profile(const Profile& profile);
 bool import_profile(const std::string& text, Profile& profile);
+
+// Games whose DLSS and frame generation switches ([dlss] on, [experiment] framegen) became their own in a release
+// (Assetto Corsa's, mod 0.9.22): `marker` the [launcher] key the launcher's one-time reset writes
+// (launcher/settings.h reset_new_switches). Null: not such a game.
+struct OwnSwitchesGame {
+    const wchar_t* game;
+    const wchar_t* marker;
+};
+const std::vector<OwnSwitchesGame>& own_switches_games();
+const OwnSwitchesGame* own_switches_game(const std::wstring& gameId);
+inline constexpr const wchar_t* kOwnSwitches[2][2] = {{L"dlss", L"on"}, {L"experiment", L"framegen"}};
+// For such a game, each switch its copy `copy` doesn't hold (no copy at all, or a partial one) written 0 into `into`:
+// a run copy made over the shown game's ini never carries that game's choice. Any other game: nothing written.
+void own_switches_off_where_missing(const std::wstring& gameId, const std::wstring& copy, const std::wstring& into);
 
 }  // namespace simqvfr

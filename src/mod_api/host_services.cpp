@@ -6,13 +6,19 @@
 
 #include <d3d11.h>
 
+#include <algorithm>
 #include <atomic>
+#include <cmath>
+#include <cstddef>
+#include <cstdio>
 #include <cstring>
 #include <filesystem>
+#include <memory>
 #include <mutex>
 #include <new>
 #include <set>
 #include <string>
+#include <vector>
 
 #include "../dev_build.h"
 #include "../engine/code_patch.h"
@@ -20,7 +26,11 @@
 #include "../engine/framegen_wanted.h"
 #include "../engine/nvapi_stereo.h"
 #include "../engine/multi_view_shaders.h"
+#include "../engine/d3d12_multiview.h"
 #include "../engine/texture_widen.h"
+#include "../engine/upscale_service.h"
+#include "../engine/vectors_service.h"
+#include "../games/game.h"
 #include "../games/game_notice.h"
 #include "../games/qvfr_off.h"
 #include "../log.h"
@@ -36,6 +46,7 @@
 #include "../quad/car_lighting.h"
 #include "../quad/d3d11_fixation.h"
 #include "../quad/eye_off.h"
+#include "../quad/focus_mask.h"
 #include "../quad/showcase.h"
 #include "compare_regions.h"
 #include "mod.hpp"
@@ -868,6 +879,394 @@ int32_t host_texture_widen(const SqvfrTextureWidenRule* rule) {
         return 0;
     }
 }
+
+// The D3D12 multi-view service's sized structs as far as their `size`: a field beyond it takes its default (the eye
+// size offered, no debug image; a density of 1, the box's height as its width).
+mv12::Options mv12_start_options(const SqvfrD3D12MultiViewStart* start) {
+    const SqvfrD3D12MultiViewStart st = sqvfr::read_sized(start);
+    mv12::Options o;
+    o.eyeW = st.eyeWidth;
+    o.eyeH = st.eyeHeight;
+    o.debugImage = st.debugImage != 0;
+    o.secondDraw = st.noSecondDraw == 0;
+    o.bind = st.noBind == 0;
+    o.census = st.census != 0;
+    o.rooms = st.noRooms == 0;
+    o.root = st.noRoot == 0;
+    o.twinsEarly = st.twinsAfterFirstFrame == 0;
+    o.twinThreads = st.twinThreads ? std::min<uint32_t>(st.twinThreads, 8) : 3;
+    o.stages = st.stages & (SQVFR_MV12_STAGE_POST | SQVFR_MV12_STAGE_PER_EYE | SQVFR_MV12_STAGE_DLSS);
+    o.widenQuarterStereo = st.widenQuarterStereo != 0;  // (0 from a mod built before it: taken as it is)
+    o.framegen = st.framegen != 0;  // (0 from a mod built before it: no frame generation inputs from the core)
+    o.focusAaFlags = st.focusAa & (SQVFR_FOCUS_AA_AUTO | SQVFR_FOCUS_AA_HDR | SQVFR_FOCUS_AA_DEPTH_INVERTED |
+                                   SQVFR_FOCUS_AA_MOD_UPSCALER);
+    for (int c = 0; c < 2; ++c)
+        o.focusAaMotionScale[c] =
+            std::isfinite(st.focusAaMotionScale[c]) && st.focusAaMotionScale[c] != 0 ? st.focusAaMotionScale[c] : 1.0f;
+    // Core switches, not the mod's (no ABI field): safe validation on unless 0, the fence-free ring on request.
+    if (const wchar_t* ini = host_ini_path(); *ini) {
+        o.validate = GetPrivateProfileIntW(L"experiment", L"ace_multiview_validate", 1, ini) != 0;
+        o.ringByFrames = GetPrivateProfileIntW(L"experiment", L"ace_multiview_ring_by_frames", 0, ini) != 0;
+        o.heapTail = GetPrivateProfileIntW(L"experiment", L"ace_multiview_heap_tail", 1, ini) != 0;
+        o.heapGetDesc = GetPrivateProfileIntW(L"experiment", L"ace_multiview_heap_getdesc", 1, ini) != 0;
+        o.executeHook = GetPrivateProfileIntW(L"experiment", L"ace_multiview_execute_hook", 1, ini) != 0;
+        o.roomsExtra = GetPrivateProfileIntW(L"experiment", L"ace_multiview_rooms_extra", 0, ini) != 0;
+        o.sliceCopies = GetPrivateProfileIntW(L"experiment", L"ace_multiview_slice_copies", 1, ini) != 0;
+        o.check = GetPrivateProfileIntW(L"experiment", L"ace_multiview_check", 0, ini) != 0;
+        o.postChain = GetPrivateProfileIntW(L"experiment", L"ace_multiview_post_chain", 0, ini) != 0;
+        o.msaaFocus = std::clamp(
+            static_cast<int>(GetPrivateProfileIntW(L"experiment", L"ace_multiview_msaa_focus", 2, ini)), 0, 2);
+        o.vramGuardPercent =
+            std::min<uint32_t>(GetPrivateProfileIntW(L"experiment", L"ace_multiview_vram_guard_percent", 85, ini), 100);
+        o.vramGuardRooms = GetPrivateProfileIntW(L"experiment", L"ace_multiview_vram_guard_rooms", 0, ini) != 0;
+        // The focus views' temporal AA (focus_aa): on unless 0; on, the upscaler inputs' tracing (stage 3's) runs.
+        o.focusAa = GetPrivateProfileIntW(L"experiment", L"focus_aa", 1, ini) != 0;
+        o.focusAaJumpPercent =
+            std::clamp<uint32_t>(GetPrivateProfileIntW(L"experiment", L"focus_aa_jump_percent", 25, ini), 1, 100);
+        o.focusAaJitterLog = GetPrivateProfileIntW(L"experiment", L"focus_aa_jitter_log", 0, ini) != 0;
+        // (only for a mod that asked the core to trigger it: no other mod sees any change)
+        if (o.focusAa && (o.focusAaFlags & SQVFR_FOCUS_AA_AUTO)) o.stages |= SQVFR_MV12_STAGE_DLSS;
+        // Focus screen masks: the mod's opt-in and the player's key (on unless 0).
+        o.screenMasks = st.screenMasks != 0 && GetPrivateProfileIntW(L"experiment", L"focus_screen_masks", 1, ini) != 0;
+        // The GPU profile (a diagnostic, off unless 1): its A/B phases' timing and pipeline statistics on request.
+        o.gpuProfile = GetPrivateProfileIntW(L"experiment", L"mv12_gpu_profile", 0, ini) != 0;
+        o.gpuProfileStats = GetPrivateProfileIntW(L"experiment", L"mv12_gpu_profile_stats", 0, ini) != 0;
+        o.gpuProfileSplitPhases = GetPrivateProfileIntW(L"experiment", L"mv12_gpu_profile_split_phases", 0, ini) != 0;
+        o.gpuProfileMaskPhase = GetPrivateProfileIntW(L"experiment", L"mv12_gpu_profile_mask_phase", 0, ini) != 0;
+        o.gpuProfileSettleS = GetPrivateProfileIntW(L"experiment", L"mv12_gpu_profile_settle_s", 3, ini);
+        o.gpuProfileStartS = GetPrivateProfileIntW(L"experiment", L"mv12_gpu_profile_start_s", 60, ini);
+        o.gpuProfilePhaseS = GetPrivateProfileIntW(L"experiment", L"mv12_gpu_profile_phase_s", 20, ini);
+        o.gpuProfileCycles = GetPrivateProfileIntW(L"experiment", L"mv12_gpu_profile_cycles", 2, ini);
+        o.eiBatch = GetPrivateProfileIntW(L"experiment", L"ace_multiview_ei_batch", 1, ini) != 0;
+        // Focus culling (1 unless 0 or 2) and its proofs (off unless 1 or 2: diagnostics).
+        o.focusCull = std::min<uint32_t>(GetPrivateProfileIntW(L"experiment", L"ace_multiview_focus_cull", 1, ini), 2);
+        o.focusCullProof =
+            std::min<uint32_t>(GetPrivateProfileIntW(L"experiment", L"ace_multiview_focus_cull_proof", 0, ini), 2);
+        o.focusCullMarginPercent = std::clamp<uint32_t>(
+            GetPrivateProfileIntW(L"experiment", L"ace_multiview_focus_cull_margin_percent", 115, ini), 100, 200);
+        o.focusCullTrace = GetPrivateProfileIntW(L"experiment", L"ace_multiview_focus_cull_trace", 0, ini);
+        o.maskWriters = GetPrivateProfileIntW(L"experiment", L"ace_multiview_mask_writers", 0, ini) != 0;
+        // Lower periphery texture detail: the mod's opt-in, unless the core's bisect switch takes it out (on unless 0).
+        o.peripheryMip =
+            st.peripheryMip != 0 && GetPrivateProfileIntW(L"experiment", L"ace_multiview_periphery_mip", 1, ini) != 0;
+    } else {
+        o.screenMasks = st.screenMasks != 0;  // (no ini: the mod's own choice, from its player's key)
+        o.peripheryMip = st.peripheryMip != 0;
+    }
+    return o;
+}
+bool mv12_frame_args(const SqvfrD3D12MultiViewFrame* frame, mv12::Geometry& g, double& scale, double& scaleY,
+                     bool& offAxis) {
+    if (!frame) return false;
+    const SqvfrD3D12MultiViewFrame f = sqvfr::read_sized(frame);
+    g = {};
+    g.box = f.box;
+    g.boxY = f.boxY;
+    std::memcpy(g.centre, f.centre, sizeof(g.centre));
+    scale = std::isfinite(f.scale) && f.scale > 0 ? f.scale : 1.0;
+    scaleY = std::isfinite(f.scaleY) && f.scaleY > 0 ? f.scaleY : 0.0;
+    offAxis = f.centreOffAxis != 0;  // (0 from a mod built before it: the centre in the eye's NDC)
+    for (int e = 0; e < 2; ++e)      // (0 from a mod built before it: no shift)
+        for (int c = 0; c < 2; ++c)
+            g.shift[e][c] = std::isfinite(f.focusShift[e][c]) ? std::clamp(f.focusShift[e][c], -4.0f, 4.0f) : 0.0f;
+    return true;
+}
+
+// The D3D12 multi-view service (engine/d3d12_multiview.h).
+int32_t mv12_early(const SqvfrD3D12MultiViewStart* start) {
+    if (!start) return 0;
+    const mv12::Options o = mv12_start_options(start);
+    try {
+        return mv12::early(o) ? 1 : 0;
+    } catch (...) {
+        return 0;
+    }
+}
+int32_t mv12_session(void* device, void* queue) {
+    try {
+        return mv12::session(static_cast<ID3D12Device*>(device), static_cast<ID3D12CommandQueue*>(queue)) ? 1 : 0;
+    } catch (...) {
+        return 0;
+    }
+}
+void mv12_frame(const SqvfrD3D12MultiViewFrame* frame) {
+    mv12::Geometry g;
+    double scale = 1, scaleY = 0;
+    bool offAxis = false;
+    if (!mv12_frame_args(frame, g, scale, scaleY, offAxis)) return;
+    try {
+        mv12::frame_from(g, scale, scaleY, offAxis);
+    } catch (...) {
+    }
+}
+int32_t mv12_debug_image(void** image, int32_t* state) {
+    if (!image || !state) return 0;
+    ID3D12Resource* r = nullptr;
+    D3D12_RESOURCE_STATES s{};
+    try {
+        if (!mv12::debug_image(r, s)) return 0;
+    } catch (...) {
+        return 0;
+    }
+    *image = r;
+    *state = static_cast<int32_t>(s);
+    return 1;
+}
+int32_t mv12_debug_frame(SqvfrD3D12MultiViewFrame* out) {
+    mv12::Geometry g;
+    if (!out || !mv12::debug_geometry(g)) return 0;
+    SqvfrD3D12MultiViewFrame f{};
+    f.size = sizeof(f);
+    f.box = g.box;
+    f.boxY = g.boxY;
+    std::memcpy(f.centre, g.given, sizeof(f.centre));
+    f.scale = g.eyeW && g.box > 0 ? g.focusW / (g.eyeW * g.box) : 0.0;
+    const double boxY = g.boxY > 0 ? g.boxY : g.box;
+    f.scaleY = g.eyeH && boxY > 0 ? g.focusH / (g.eyeH * boxY) : 0.0;
+    f.centreOffAxis = g.offAxis ? 1 : 0;
+    sqvfr::write_sized(out, f);
+    return 1;
+}
+uint64_t mv12_debug_serial() {
+    return mv12::debug_serial();
+}
+int32_t mv12_focus_source(void* list, void* resource, SqvfrD3D12MultiViewSource* out) {
+    if (!out) return 0;
+    mv12::FocusSource f;
+    try {
+        if (!mv12::focus_source(static_cast<ID3D12GraphicsCommandList*>(list), static_cast<ID3D12Resource*>(resource),
+                                f))
+            return 0;
+    } catch (...) {
+        return 0;
+    }
+    SqvfrD3D12MultiViewSource o{};
+    o.size = sizeof(o);
+    o.room = f.room;
+    o.subresource = f.subresource;
+    o.state = static_cast<int32_t>(f.state);
+    o.how = f.how;
+    std::memcpy(o.rect, f.rect, sizeof(o.rect));
+    std::memcpy(o.density, f.density, sizeof(o.density));
+    o.format = static_cast<int32_t>(f.format);
+    o.stateFrom = f.stateFrom == 3 ? 2 : f.stateFrom;  // (the ABI keeps 0, 1, 2: an exact carried state is carried)
+    sqvfr::write_sized(out, o);
+    return 1;
+}
+int32_t mv12_focus_copy(void* list, const SqvfrD3D12MultiViewSource* source, int32_t eye, void* ours,
+                        int32_t oursState) {
+    if (!source) return 0;
+    const SqvfrD3D12MultiViewSource in = sqvfr::read_sized(source);  // (a mod's struct cut short: stateFrom 0)
+    mv12::FocusSource f;
+    f.room = static_cast<ID3D12Resource*>(in.room);
+    f.subresource = in.subresource;
+    f.state = static_cast<D3D12_RESOURCE_STATES>(in.state);
+    f.how = in.how;
+    std::memcpy(f.rect, in.rect, sizeof(f.rect));
+    std::memcpy(f.density, in.density, sizeof(f.density));
+    f.format = static_cast<DXGI_FORMAT>(in.format);
+    f.stateFrom = in.stateFrom;
+    try {
+        return mv12::focus_copy(static_cast<ID3D12GraphicsCommandList*>(list), f, eye,
+                                static_cast<ID3D12Resource*>(ours), static_cast<D3D12_RESOURCE_STATES>(oursState));
+    } catch (...) {
+        return 0;
+    }
+}
+int32_t mv12_focus_hand_back(void* list, void* gameOutput, int32_t eye, void* ours, int32_t oursState) {
+    try {
+        return mv12::focus_hand_back(static_cast<ID3D12GraphicsCommandList*>(list),
+                                     static_cast<ID3D12Resource*>(gameOutput), eye, static_cast<ID3D12Resource*>(ours),
+                                     static_cast<D3D12_RESOURCE_STATES>(oursState));
+    } catch (...) {
+        return 0;
+    }
+}
+// The focus views' temporal AA: a mod's struct read as far as its size (a field beyond it: its default).
+mv12::FocusAaInputs mv12_focus_aa_args(const SqvfrFocusAaInputs* in) {
+    const SqvfrFocusAaInputs a = sqvfr::read_sized(in);
+    mv12::FocusAaInputs f;
+    f.list = static_cast<ID3D12GraphicsCommandList*>(a.list);
+    f.eye = a.eye;
+    f.colour = static_cast<ID3D12Resource*>(a.colour);
+    f.depth = static_cast<ID3D12Resource*>(a.depth);
+    f.motion = static_cast<ID3D12Resource*>(a.motion);
+    f.gameOutput = static_cast<ID3D12Resource*>(a.gameOutput);
+    for (int c = 0; c < 2; ++c) {
+        f.jitter[c] = std::isfinite(a.jitter[c]) ? a.jitter[c] : 0.0f;
+        f.motionScale[c] = std::isfinite(a.motionScale[c]) ? a.motionScale[c] : 0.0f;
+    }
+    f.flags = a.flags & (SQVFR_FOCUS_AA_HDR | SQVFR_FOCUS_AA_DEPTH_INVERTED | SQVFR_FOCUS_AA_RESET);
+    auto pos = [](float v) { return std::isfinite(v) && v > 0 ? v : 0.0f; };
+    f.frameMs = pos(a.frameMs);
+    f.cameraNear = pos(a.cameraNear);
+    f.cameraFar = pos(a.cameraFar);
+    f.fovY = pos(a.fovY);
+    f.exposure = static_cast<ID3D12Resource*>(a.exposure);  // (null for a mod whose struct ends before it)
+    // Frame generation's (appended 2026-12-20): a mod's struct ending before them gives no mask and the default bases.
+    f.reactive = static_cast<ID3D12Resource*>(a.reactive);
+    f.reactiveBits = a.reactiveBits;
+    f.basesGiven = in && in->size >= offsetof(SqvfrFocusAaInputs, inputBase) + sizeof(a.inputBase);
+    if (f.basesGiven) std::memcpy(f.inputBase, a.inputBase, sizeof(f.inputBase));
+    f.sizeGiven = in && in->size >= offsetof(SqvfrFocusAaInputs, inputSize) + sizeof(a.inputSize) && a.inputSize[0] &&
+                  a.inputSize[1];
+    if (f.sizeGiven) std::memcpy(f.inputSize, a.inputSize, sizeof(f.inputSize));
+    return f;
+}
+int32_t mv12_focus_aa(const SqvfrFocusAaInputs* in) {
+    if (!in) return 0;
+    try {
+        return mv12::focus_aa(mv12_focus_aa_args(in));
+    } catch (...) {
+        return 0;
+    }
+}
+// The mod's upscaler: the core's FocusUpscale handed over as the ABI's struct.
+static std::atomic<SqvfrFocusUpscaleFn> modUpscaler{nullptr};  // (set at start, read on render threads)
+bool mv12_upscale(void* context, const mv12::FocusUpscale& u) {
+    const SqvfrFocusUpscaleFn fn = modUpscaler.load();
+    if (!fn) return false;
+    SqvfrFocusUpscale in{sizeof(SqvfrFocusUpscale)};
+    in.list = u.list;
+    in.eye = u.eye;
+    in.colour = u.colour;
+    in.depth = u.depth;
+    in.motion = u.motion;
+    in.output = u.output;
+    in.width = u.width;
+    in.height = u.height;
+    for (int c = 0; c < 2; ++c) {
+        in.density[c] = u.density[c];
+        in.jitter[c] = u.jitter[c];
+    }
+    in.reset = u.reset ? 1 : 0;
+    in.gameList = const_cast<void*>(u.gameList);
+    in.exposure = u.exposure;
+    in.exposureWanted = u.exposureWanted ? 1 : 0;
+    // (the mod's code, under its guard like every other callback: a fault there turns the mod off, FSR goes on)
+    return mod_call("d3d12_multiview.focus_upscaler", fn, context, static_cast<const SqvfrFocusUpscale*>(&in)) == 1;
+}
+static int32_t mv12_set_focus_upscaler(SqvfrFocusUpscaleFn fn, void* context) {
+    try {
+        modUpscaler.store(fn);
+        mv12::set_focus_upscaler(fn ? &mv12_upscale : nullptr, context);
+        return 1;
+    } catch (...) {
+        return 0;
+    }
+}
+static int32_t mv12_focus_aa_after_upscaler(const SqvfrFocusAaInputs* in) {
+    if (!in) return 0;
+    try {
+        return mv12::focus_aa_arm(mv12_focus_aa_args(in));
+    } catch (...) {
+        return 0;
+    }
+}
+static int32_t mv12_list_state(void* list, void* resource, uint32_t subresource, int32_t* state) {
+    if (!list || !resource || !state) return 0;
+    try {
+        D3D12_RESOURCE_STATES s{};
+        if (!mv12::list_state(static_cast<ID3D12GraphicsCommandList*>(list), static_cast<ID3D12Resource*>(resource),
+                              subresource, s))
+            return 0;
+        *state = static_cast<int32_t>(s);
+        return 1;
+    } catch (...) {
+        return 0;
+    }
+}
+static_assert(int{SQVFR_FOCUS_AA_HDR} == int{mv12::kFocusAaHdr} &&
+                  int{SQVFR_FOCUS_AA_MOD_UPSCALER} == int{mv12::kFocusAaModUpscaler} &&
+                  int{SQVFR_FOCUS_AA_DEPTH_INVERTED} == int{mv12::kFocusAaDepthInverted} &&
+                  int{SQVFR_FOCUS_AA_RESET} == int{mv12::kFocusAaReset} &&
+                  int{SQVFR_FOCUS_AA_AUTO} == int{mv12::kFocusAaAuto} &&
+                  int{SQVFR_MV12_FOCUS_AA} == int{mv12::kFocusAa} &&
+                  int{SQVFR_MV12_FOCUS_AA_RESETS} == int{mv12::kFocusAaResets},
+              "the ABI's focus AA flags and counters are mv12's");
+static_assert(int{SQVFR_MV12_SLICE_CLEARS} == int{mv12::kSliceClears} &&
+                  int{SQVFR_MV12_VIEW_SLOTS_FULL} == int{mv12::kViewSlotsFull} &&
+                  int{SQVFR_MV12_TWIN_BINDS} == int{mv12::kTwinBinds} &&
+                  int{SQVFR_MV12_FOCUS_AA_RESETS} + 1 == int{mv12::kCounts} &&
+                  int{SQVFR_MV12_PER_EYE_UAV_KEPT} == int{mv12::kPerEyeUavKept} &&
+                  int{SQVFR_MV12_POST_HELD} == int{mv12::kPostHeld} &&
+                  int{SQVFR_MV12_FOCUS_SOURCES} == int{mv12::kFocusSources} &&
+                  int{SQVFR_MV12_PER_EYE_DOUBLED} == int{mv12::kPerEyeDoubled} &&
+                  int{SQVFR_MV12_POST_DRAWS} == int{mv12::kPostDraws} &&
+                  int{SQVFR_MV12_STAGE_POST} == int{mv12::kStagePost} &&
+                  int{SQVFR_MV12_STAGE_PER_EYE} == int{mv12::kStagePerEye} &&
+                  int{SQVFR_MV12_STAGE_DLSS} == int{mv12::kStageDlss} &&
+                  int{SQVFR_MV12_FRAMES_HELD} == int{mv12::kFramesHeld} &&
+                  int{SQVFR_MV12_CACHED_REFUSED} == int{mv12::kCachedRefused} &&
+                  int{SQVFR_MV12_LIBRARY_MISSES} == int{mv12::kLibraryMisses},
+              "the ABI's SQVFR_MV12_* counters are mv12::Count's, in order");
+uint64_t mv12_count(uint32_t which) {
+    return mv12::count(static_cast<mv12::Count>(which));
+}
+// Frame generation's inputs from the service (appended 2026-12-20): the mod's struct written as far as its size.
+int32_t mv12_framegen_view(int32_t view, SqvfrFramegenView* out) {
+    if (!out) return 0;
+    mv12::FramegenView v;
+    try {
+        if (!mv12::framegen_view(view, v)) return 0;
+    } catch (...) {
+        return 0;
+    }
+    SqvfrFramegenView o{};
+    o.size = sizeof(o);
+    o.api = 1;
+    o.motion = v.motion;
+    o.depth = v.depth;
+    o.reactive = v.reactive;
+    o.motionState = o.depthState = o.reactiveState =
+        static_cast<int32_t>(D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+    o.width = o.viewWidth = v.width;
+    o.height = o.viewHeight = v.height;
+    o.depthTerms[0] = v.depthTerms[0];
+    o.depthTerms[1] = v.depthTerms[1];
+    o.fresh = v.fresh ? 1 : 0;
+    o.headRemoved = 0;  // (the game's vectors: the head's own motion in them)
+    o.jitter[0] = v.jitter[0];
+    o.jitter[1] = v.jitter[1];
+    o.reactiveBits = v.reactive ? v.reactiveBits : 0;
+    sqvfr::write_sized(out, o);
+    return 1;
+}
+void mv12_framegen_caps(SqvfrFramegenCaps* out) {
+    if (!out) return;
+    mv12::FramegenCaps c;
+    try {
+        c = mv12::framegen_caps();
+    } catch (...) {
+    }
+    SqvfrFramegenCaps o{};
+    o.size = sizeof(o);
+    o.vectors = c.vectors ? 1 : 0;
+    o.depth = c.depth ? 1 : 0;
+    o.focusVectors = c.focusVectors ? 1 : 0;
+    sqvfr::write_sized(out, o);
+}
+const SqvfrD3D12MultiView* host_d3d12_multiview() {
+    static const SqvfrD3D12MultiView table = {sizeof(SqvfrD3D12MultiView),
+                                              mv12_early,
+                                              mv12_session,
+                                              mv12_frame,
+                                              mv12_debug_image,
+                                              mv12_count,
+                                              mv12_debug_frame,
+                                              mv12_debug_serial,
+                                              mv12_focus_source,
+                                              mv12_focus_hand_back,
+                                              mv12_focus_copy,
+                                              mv12_focus_aa,
+                                              mv12_set_focus_upscaler,
+                                              mv12_list_state,
+                                              mv12_focus_aa_after_upscaler,
+                                              mv12_framegen_view,
+                                              mv12_framegen_caps};
+    return &table;
+}
+
 int32_t host_texture_widened(void* texture, SqvfrTextureWidened* out) {
     simqvfr::widen::Widened w;
     if (!out || !simqvfr::widen::widened(texture, w))
@@ -900,6 +1299,217 @@ int32_t host_save_region(void* context, void* texture, const int32_t rect[4], co
     } catch (...) {
         return 0;
     }
+}
+
+// The focus mask's mesh (quad/focus_mask.h: the compositor's own shape and margin) for a mod drawing it
+// (SqvfrHost::focus_mask_mesh). What the mod hands over is clamped as the core's own path does (focus_area_from: the
+// radius 0..1, an outline's radius 0) and a non-finite value is nothing to mask. The last few input sets' meshes are
+// kept (a mod's count-then-fill asks build one mesh), their share made only when asked for; a set not among them logs
+// one line (kMeshLines a process), formatted and written outside the lock. Nothing thrown crosses the table.
+namespace focus_mask_cache {
+
+constexpr size_t kSlots = 8;
+constexpr int kMeshLines = 32;
+struct Key {
+    std::string mod;
+    FocusArea area;
+    unsigned margin = 0;
+    uint32_t width = 0, height = 0;
+    bool operator==(const Key& o) const {
+        return mod == o.mod && area == o.area && margin == o.margin && width == o.width && height == o.height;
+    }
+};
+struct Slot {
+    bool used = false;
+    Key key;
+    std::shared_ptr<const std::vector<float>> mesh;
+    bool shareMade = false;
+    double share = 0;
+};
+std::mutex mutex;
+Slot slots[kSlots];
+size_t next = 0;
+int lines = 0;
+
+// The area as the core would compose it, or false for one with a non-finite value (nothing to mask).
+bool sanitize(const SqvfrFocusArea* in, uint32_t width, uint32_t height, FocusArea& a) {
+    const SqvfrFocusArea c = sqvfr::read_sized(in);
+    const auto finite = [](float v) { return std::isfinite(v); };
+    a = FocusArea();
+    a.points = std::clamp(c.points, 0, kFocusPointsMax);
+    for (int i = 0; i < 2 * a.points; ++i) {
+        if (!finite(c.point[i]))
+            return false;
+        a.point[i] = std::clamp(c.point[i], 0.0f, 1.0f);  // shares of the box
+    }
+    if (!finite(c.radius))
+        return false;
+    a.radius = a.outline() ? 0.0f : std::clamp(c.radius, 0.0f, 1.0f);
+    a.aspect = static_cast<float>(width) / static_cast<float>(height);  // square texels
+    if (in->size >= offsetof(SqvfrFocusArea, visible) + sizeof(c.visible)) {
+        for (int i = 0; i < 4; ++i) {
+            if (!finite(c.visible[i]))
+                return false;
+            a.visible[i] = std::clamp(c.visible[i], 0.0f, 1.0f);
+        }
+        if (!(a.visible[2] > a.visible[0]) || !(a.visible[3] > a.visible[1]))
+            return false;  // a box shown nowhere: nothing it could follow
+    }  // (an older struct without `visible`: the whole box shown, FocusArea's default)
+    return true;
+}
+
+}  // namespace focus_mask_cache
+
+static int32_t host_focus_mask_mesh(const SqvfrHost* host, const SqvfrFocusArea* area, int32_t marginTexels,
+                                    uint32_t width, uint32_t height, float* out, uint32_t capacity, double* shareSaved) {
+    namespace fc = focus_mask_cache;
+    try {
+        if (shareSaved)
+            *shareSaved = 0;
+        if (!area || area->size < sizeof(uint32_t) || !width || !height)
+            return 0;
+        fc::Key key;
+        key.mod = host && host->modId ? host->modId : "";
+        key.margin = static_cast<unsigned>(std::clamp(marginTexels, 0, 4096));
+        key.width = width;
+        key.height = height;
+        if (!fc::sanitize(area, width, height, key.area))
+            return 0;
+        std::shared_ptr<const std::vector<float>> mesh;
+        double share = 0;
+        bool known = false, shareKnown = false;
+        {
+            std::lock_guard<std::mutex> guard(fc::mutex);
+            for (fc::Slot& s : fc::slots)
+                if (s.used && s.key == key) {
+                    known = true;
+                    mesh = s.mesh;
+                    shareKnown = s.shareMade;
+                    share = s.share;
+                    break;
+                }
+        }
+        if (!known)
+            mesh = std::make_shared<const std::vector<float>>(
+                focus_mask_mesh(key.area, focus_mask_margin(key.margin, width, height)));
+        const auto vertices = static_cast<int32_t>(mesh->size() / 2);
+        const bool wantShare = shareSaved || !known;  // (the log line of a new set says it too)
+        if (wantShare && !shareKnown) {
+            share = vertices ? focus_mask_share(key.area, width, height, key.margin) : 0.0;
+            shareKnown = true;
+        }
+        if (shareSaved)
+            *shareSaved = share;
+        if (out && vertices && capacity >= mesh->size())
+            std::memcpy(out, mesh->data(), mesh->size() * sizeof(float));
+        int line = 0;
+        {
+            std::lock_guard<std::mutex> guard(fc::mutex);
+            fc::Slot* slot = nullptr;
+            for (fc::Slot& s : fc::slots)
+                if (s.used && s.key == key)
+                    slot = &s;
+            if (!slot) {
+                slot = &fc::slots[fc::next];
+                fc::next = (fc::next + 1) % fc::kSlots;
+                slot->used = true;
+                slot->key = key;
+                slot->mesh = mesh;
+                slot->shareMade = false;
+                if (fc::lines <= fc::kMeshLines)
+                    line = ++fc::lines;
+            }
+            if (shareKnown) {
+                slot->shareMade = true;
+                slot->share = share;
+            }
+        }
+        if (line) {  // (formatted and written outside the lock)
+            const char* id = key.mod.empty() ? "a mod" : key.mod.c_str();
+            if (line > fc::kMeshLines) {
+                logf("focus mask mesh (%s): further new asks not logged (%d said)", id, fc::kMeshLines);
+            } else {
+                const FocusArea& a = key.area;
+                char shape[64];
+                if (a.outline())
+                    std::snprintf(shape, sizeof(shape), "an outline of %d points", a.points);
+                else if (a.radius > 0)
+                    std::snprintf(shape, sizeof(shape), "a box rounded %.0f%%", a.radius * 100);
+                else
+                    std::snprintf(shape, sizeof(shape), "the plain box");
+                logf("focus mask mesh (%s): asked for %s%s, margin %u texels, a %ux%u focus view: %d vertices (%d "
+                     "triangles), %.1f%% of its texels saved%s",
+                     id, shape, a.clipped() ? " shown only in part (the runtime's focus region)" : "", key.margin, width,
+                     height, vertices, vertices / 3, 100.0 * share, vertices ? "" : " (nothing to mask)");
+            }
+        }
+        return vertices;
+    } catch (...) {
+        return 0;
+    }
+}
+
+// The vector helper (engine/vectors_service.h, SqvfrHost::vectors_make). [experiment] vectors_service_log=1 (the
+// launch's ini, else the mods' ini) adds a line every 90 calls per view and purpose. Nothing thrown crosses the table.
+static int32_t host_vectors_make(const SqvfrHost* host, void* context, const SqvfrVectorsView* in,
+                                 SqvfrVectorsOut* out) {
+    static const bool verbose = [] {
+        const wchar_t* ini = host_ini_path();
+        const bool on = GetPrivateProfileIntW(L"experiment", L"vectors_service_log", 0,
+                                              ini && *ini ? ini : mods_ini().c_str()) != 0;
+        simqvfr::vectors::set_verbose(on);
+        return on;
+    }();
+    (void)verbose;
+    try {
+        return simqvfr::vectors::make(host && host->modId ? host->modId : "", context, in, out);
+    } catch (...) {
+        return 0;
+    }
+}
+
+// The upscaler service (engine/upscale_service.h, SqvfrHost::upscale_*). [experiment] upscale_service_log=1 (the
+// launch's ini, else the mods' ini) adds a line every 90 evaluations per view. Nothing thrown crosses the table.
+static const char* host_mod_id(const SqvfrHost* host) {
+    return host && host->modId ? host->modId : "";
+}
+static int32_t host_upscale_start(const SqvfrHost* host, void* device, const SqvfrUpscaleStart* start) {
+    static const bool verbose = [] {
+        const wchar_t* ini = host_ini_path();
+        const bool on = GetPrivateProfileIntW(L"experiment", L"upscale_service_log", 0,
+                                              ini && *ini ? ini : mods_ini().c_str()) != 0;
+        simqvfr::upscale::set_verbose(on);
+        return on;
+    }();
+    (void)verbose;
+    try {
+        // The game's mod.json should declare the service ("features": {"upscaler": true}): only then does the launcher
+        // show its DLSS card and start the game's first settings copy with DLSS off. Said once a process.
+        static std::atomic<bool> said{false};
+        const char* gameId = host && host->gameId ? host->gameId : "";
+        const games::GameInfo* game = *gameId ? games::game_by_id(gameId) : nullptr;
+        if (game && !game->features.upscalerService && !game->features.sideLoadedDlss && !said.exchange(true))
+            logf(
+                "upscale: %s: the game %s's mod.json doesn't declare \"features\": {\"upscaler\": true}: the "
+                "launcher shows no DLSS card for it and its first settings copy keeps DLSS as another game left it "
+                "(declare the key)",
+                host_mod_id(host), gameId);
+        return simqvfr::upscale::start(host_mod_id(host), host_ini_path(), device, start);
+    } catch (...) {
+        return 0;
+    }
+}
+static int32_t host_upscale_state(const SqvfrHost*, SqvfrUpscaleState* state) {
+    return simqvfr::upscale::state(state);
+}
+static int32_t host_upscale_jitter(const SqvfrHost*, SqvfrUpscaleJitter* jitter) {
+    return simqvfr::upscale::jitter(jitter);
+}
+static int32_t host_upscale_evaluate(const SqvfrHost* host, void* context, const SqvfrUpscaleView* view) {
+    return simqvfr::upscale::evaluate(host_mod_id(host), context, view);
+}
+static void host_upscale_stop(const SqvfrHost* host, void* context) {
+    simqvfr::upscale::stop(host_mod_id(host), context);
 }
 
 const SqvfrHost& host_table() {
@@ -952,6 +1562,14 @@ const SqvfrHost& host_table() {
         h.save_region = host_save_region;
         h.texture_widen = host_texture_widen;
         h.texture_widened = host_texture_widened;
+        h.focus_mask_mesh = host_focus_mask_mesh;
+        h.vectors_make = host_vectors_make;
+        h.upscale_start = host_upscale_start;
+        h.upscale_state = host_upscale_state;
+        h.upscale_jitter = host_upscale_jitter;
+        h.upscale_evaluate = host_upscale_evaluate;
+        h.upscale_stop = host_upscale_stop;
+        h.d3d12_multiview = host_d3d12_multiview;
         return h;
     }();
     return host;

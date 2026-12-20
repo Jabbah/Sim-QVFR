@@ -27,6 +27,7 @@
 #include <cstdint>
 #include <cstring>
 #include <string>
+#include <vector>
 
 #include "mod_box_keep.h"
 #include "mod_probe_logic.h"
@@ -45,10 +46,18 @@ struct W2Settings {
     bool ab = false;               // ac_w2_ab (ini only, with ac_checks; 0.9.0 default 0): a frame in 600 without the
                                    // second view (the focus picture of the frame before reused), for the GPU A/B
     uint32_t compareEvery = 150;   // the session's scene frames between the self-checks (both eyes)
+    bool lowQuantile = true;       // ac_w2_fit (ini only, a developer's A/B): 1 (unset) each bin's curve value a low
+                                   // quantile of its final values (glow-robust); 0 the bin's mean, as 0.9.3
+    bool monotone = true;          // ac_w2_monotone (ini only, a developer's A/B): 1 (unset) each channel's curve made
+                                   // non-decreasing (w2_isotonic); 0 the curves as fitted, as 0.9.13
+    uint32_t eyeSource = 0;        // ac_w2_eye_source (ini only, a diagnostic A/B): where the atlas reads each eye
+                                   // (w2_eye_source): 0 (unset) the game's own eye image, 1 the submitted swapchain
+                                   // image (0.9.25's read), 2 always a copy held at OpenComposite's copy
     static constexpr uint32_t kMaxResidualPercent = 200;
 };
 
-inline W2Settings w2_settings(int on, int follow = -1, long long residualPercent = -1, int ab = -1) {
+inline W2Settings w2_settings(int on, int follow = -1, long long residualPercent = -1, int ab = -1, int fit = -1,
+                              int monotone = -1, int eyeSource = -1) {
     W2Settings s;
     if (on >= 0)
         s.on = on != 0;
@@ -58,6 +67,10 @@ inline W2Settings w2_settings(int on, int follow = -1, long long residualPercent
         s.residualPercent = static_cast<uint32_t>(std::min<long long>(residualPercent, W2Settings::kMaxResidualPercent));
     if (ab >= 0)
         s.ab = ab != 0;
+    if (fit >= 0)
+        s.lowQuantile = fit != 0;
+    if (monotone >= 0) s.monotone = monotone != 0;
+    if (eyeSource >= 0 && eyeSource <= 2) s.eyeSource = static_cast<uint32_t>(eyeSource);
     return s;
 }
 
@@ -232,9 +245,64 @@ struct W2Curve {
     uint32_t used[3] = {};  // bins with at least kW2MinCount pixels
 };
 
+// One channel's curve made non-decreasing: the least-squares fit with equal weights a bin (pool adjacent violators: a
+// run that goes down takes its mean). A brighter scene colour must never come out darker: a channel bent down in a
+// bright sky turned it purple or black, and a fit flattened by bloom looked foggy. (recon: ac/pure-exposure)
+inline void w2_isotonic(float (&y)[kW2Bins]) {
+    float pv[kW2Bins];
+    uint32_t pw[kW2Bins];
+    uint32_t n = 0;
+    for (int i = 0; i < kW2Bins; ++i) {
+        float v = y[i];
+        uint32_t w = 1;
+        while (n > 0 && pv[n - 1] > v) {  // (the same steps as kW2IsotonicHlsl: the GPU's curve within rounding)
+            --n;
+            v = (pv[n] * static_cast<float>(pw[n]) + v * static_cast<float>(w)) / static_cast<float>(pw[n] + w);
+            w += pw[n];
+        }
+        pv[n] = v;
+        pw[n] = w;
+        ++n;
+    }
+    int at = 0;
+    for (uint32_t k = 0; k < n; ++k)
+        for (uint32_t j = 0; j < pw[k]; ++j) y[at++] = pv[k];
+}
+
+// w2_isotonic on the GPU (kW2Shaders' Curve and CurveQ, and the WARP parity test): over `gv`, one thread of the group.
+inline constexpr char kW2IsotonicHlsl[] = R"(
+#ifndef BINS
+#define BINS 64
+#endif
+groupshared float gv[BINS];
+void Isotonic() {
+    float pv[BINS];
+    uint pw[BINS];
+    uint n = 0;
+    for (uint i = 0; i < BINS; ++i) {
+        float v = gv[i];
+        uint w = 1;
+        while (n > 0 && pv[n - 1] > v) {
+            --n;
+            v = (pv[n] * (float)pw[n] + v * (float)w) / (float)(pw[n] + w);
+            w += pw[n];
+        }
+        pv[n] = v;
+        pw[n] = w;
+        ++n;
+    }
+    uint at = 0;
+    for (uint k = 0; k < n; ++k)
+        for (uint j = 0; j < pw[k]; ++j)
+            gv[at++] = pv[k];
+}
+)";
+
 // The bins' sums (fixed point) and counts to a curve: a bin with too few pixels takes the linear interpolation of its
 // nearest used neighbours (or the nearer one's value at the ends); a channel with none maps to its own value, clamped.
-inline W2Curve w2_curve(const uint32_t (&sums)[3][kW2Bins], const uint32_t (&counts)[3][kW2Bins]) {
+// `monotone` (ac_w2_monotone): each channel then made non-decreasing (w2_isotonic).
+inline W2Curve w2_curve(const uint32_t (&sums)[3][kW2Bins], const uint32_t (&counts)[3][kW2Bins],
+                        bool monotone = true) {
     W2Curve c;
     for (int ch = 0; ch < 3; ++ch) {
         float y[kW2Bins];
@@ -264,12 +332,143 @@ inline W2Curve w2_curve(const uint32_t (&sums)[3][kW2Bins], const uint32_t (&cou
                 c.y[ch][b] = std::clamp(
                     std::exp2(kW2LogMin + (b + 0.5f) * (kW2LogMax - kW2LogMin) / kW2Bins), 0.0f, 1.0f);
         }
+        if (monotone) w2_isotonic(c.y[ch]);
     }
     return c;
 }
 
-// The fit on the CPU (tests): `pre` and `post` `n` RGB triples (post 0..1 as stored).
-inline W2Curve w2_fit(const float* pre, const float* post, size_t n) {
+// ---- The low-quantile fit (ac_w2_fit 1, the default) ----
+//
+// The game's glare and bloom are added on top of the scene (YEBIS screen-blends its glare in the tone pass), so where a
+// strong light glows (Custom Shaders Patch's emissive rev LEDs) a bin's MEAN final is lifted in that light's colour and
+// the curve tints every pixel of the box with it. The pixels the glow doesn't reach are the lower part of each bin's
+// final values: each bin's curve value is a low quantile of them instead, paired with the same quantile of the bin's
+// "before" values (so a bin's spread doesn't shift the curve), resampled at the bins' centres. The residual then
+// carries the glow where it is. (recon: ac/emissive-green-focus)
+inline constexpr float kW2Quantile = 0.25f;  // a clean pixel's value while under 3/4 of a bin glows (ac_w2_test)
+inline constexpr int kW2PostLevels = 64;     // a bin's final values in levels of 4 8-bit steps (count + offsets)
+inline constexpr int kW2PreSubs = 16;        // a bin's "before" values in sixteenths of the bin
+inline constexpr uint32_t kW2QPreBase = 3u * kW2Bins * kW2PostLevels * 2;  // the "before" counts' first word
+inline constexpr uint32_t kW2QAccWords = kW2QPreBase + 3u * kW2Bins * kW2PreSubs;
+
+// A pre-post channel's bin and its sixteenth of the bin (below the first bin: its first; above the last: its last).
+inline void w2_bin_sub(float v, int& bin, int& sub) {
+    const float l = std::log2(std::max(v, 1e-7f));
+    const float t = (l - kW2LogMin) / (kW2LogMax - kW2LogMin) * kW2Bins;
+    bin = std::clamp(static_cast<int>(std::floor(t)), 0, kW2Bins - 1);
+    sub = std::clamp(static_cast<int>(std::floor((t - static_cast<float>(bin)) * kW2PreSubs)), 0, kW2PreSubs - 1);
+}
+
+// One pixel's channel into the quantile fit's words (the shader's layout: per channel, bin and level a count and the
+// sum of the 8-bit values' offsets in the level; then per channel, bin and sixteenth a count).
+inline void w2_accumulate(uint32_t* acc, int ch, float pre, float post) {
+    int b, s;
+    w2_bin_sub(pre, b, s);
+    const uint32_t q = static_cast<uint32_t>(std::clamp(post, 0.0f, 1.0f) * 255.0f + 0.5f);
+    const uint32_t at = ((static_cast<uint32_t>(ch) * kW2Bins + b) * kW2PostLevels + (q >> 2)) * 2;
+    acc[at] += 1;
+    acc[at + 1] += q & 3;
+    acc[kW2QPreBase + (static_cast<uint32_t>(ch) * kW2Bins + b) * kW2PreSubs + s] += 1;
+}
+
+// The value (8-bit steps) at share `f` (0..1) of level `l`'s pixels whose offsets average `meanOff`. `spread` (a
+// neighbouring level holds pixels too: part of a wider spread): uniform round the mean, as wide as the level allows;
+// else (a level alone: concentrated values) the two 8-bit values either side of the mean, each over its own step.
+inline float w2_in_level(int l, float meanOff, float f, bool spread) {
+    const float m = 4.0f * static_cast<float>(l) + meanOff;
+    if (spread) {
+        const float h = std::min(m - (4.0f * static_cast<float>(l) - 0.5f), (4.0f * static_cast<float>(l) + 3.5f) - m);
+        return m - h + 2 * h * f;
+    }
+    const float lo = std::floor(m), wLo = 1.0f - (m - lo);
+    return f < wLo ? lo - 0.5f + f / wLo : lo + 0.5f + (f - wLo) / (1.0f - wLo);
+}
+
+// The quantile fit's words to a curve. Each bin with at least kW2MinCount pixels gives a point: x its "before" values'
+// kW2Quantile-th quantile (in bins, uniform within a sixteenth), y its final values' (w2_in_level within the level the
+// quantile falls in). The curve at each bin's centre: linear between the points either side of it, flat past the ends;
+// no point at all: the colour as it is (as w2_curve). `monotone` (ac_w2_monotone, the default): then made non-decreasing
+// as the mean fit's (w2_isotonic): a grade that bends a channel down is rare, a fit that does it by spatial post (bloom
+// over a bright sky, a weather script's exposure pass) turned colours negative. (recon: ac/pure-exposure)
+inline W2Curve w2_curve_quantile(const uint32_t* acc, bool monotone = true) {
+    W2Curve c;
+    for (int ch = 0; ch < 3; ++ch) {
+        float px[kW2Bins], py[kW2Bins];
+        bool ok[kW2Bins];
+        for (int b = 0; b < kW2Bins; ++b) {
+            const uint32_t base = ((static_cast<uint32_t>(ch) * kW2Bins + b) * kW2PostLevels) * 2;
+            uint32_t n = 0;
+            for (int l = 0; l < kW2PostLevels; ++l)
+                n += acc[base + l * 2];
+            ok[b] = n >= kW2MinCount;
+            px[b] = static_cast<float>(b) + 0.5f;
+            py[b] = 0;
+            c.used[ch] += ok[b] ? 1 : 0;
+            if (!ok[b])
+                continue;
+            const float target = kW2Quantile * static_cast<float>(n);
+            float cum = 0;
+            for (int l = 0; l < kW2PostLevels; ++l) {
+                const float k = static_cast<float>(acc[base + l * 2]);
+                if (k == 0)
+                    continue;
+                if (cum + k > target) {
+                    const bool spread = (l > 0 && acc[base + (l - 1) * 2]) ||
+                                        (l + 1 < kW2PostLevels && acc[base + (l + 1) * 2]);
+                    py[b] = w2_in_level(l, static_cast<float>(acc[base + l * 2 + 1]) / k, (target - cum) / k, spread) /
+                            255.0f;
+                    break;
+                }
+                cum += k;
+            }
+            const uint32_t pre = kW2QPreBase + (static_cast<uint32_t>(ch) * kW2Bins + b) * kW2PreSubs;
+            cum = 0;
+            for (int s = 0; s < kW2PreSubs; ++s) {
+                const float k = static_cast<float>(acc[pre + s]);
+                if (k == 0)
+                    continue;
+                if (cum + k > target) {
+                    px[b] = static_cast<float>(b) + (static_cast<float>(s) + (target - cum) / k) / kW2PreSubs;
+                    break;
+                }
+                cum += k;
+            }
+        }
+        for (int b = 0; b < kW2Bins; ++b) {
+            const float centre = static_cast<float>(b) + 0.5f;
+            int l = -1, r = -1;
+            if (ok[b])
+                (px[b] <= centre ? l : r) = b;
+            for (int i = b - 1; l < 0 && i >= 0; --i)
+                if (ok[i])
+                    l = i;
+            for (int i = b + 1; r < 0 && i < kW2Bins; ++i)
+                if (ok[i])
+                    r = i;
+            if (l >= 0 && r >= 0)
+                c.y[ch][b] = py[l] + (py[r] - py[l]) * (centre - px[l]) / (px[r] - px[l]);
+            else if (l >= 0)
+                c.y[ch][b] = py[l];
+            else if (r >= 0)
+                c.y[ch][b] = py[r];
+            else
+                c.y[ch][b] = std::clamp(std::exp2(kW2LogMin + centre * (kW2LogMax - kW2LogMin) / kW2Bins), 0.0f, 1.0f);
+        }
+        if (monotone) w2_isotonic(c.y[ch]);
+    }
+    return c;
+}
+
+// The fit on the CPU (tests): `pre` and `post` `n` RGB triples (post 0..1 as stored). `lowQuantile` as ac_w2_fit,
+// `monotone` as ac_w2_monotone.
+inline W2Curve w2_fit(const float* pre, const float* post, size_t n, bool lowQuantile = true, bool monotone = true) {
+    if (lowQuantile) {
+        std::vector<uint32_t> acc(kW2QAccWords, 0);
+        for (size_t i = 0; i < n; ++i)
+            for (int ch = 0; ch < 3; ++ch)
+                w2_accumulate(acc.data(), ch, pre[i * 3 + ch], post[i * 3 + ch]);
+        return w2_curve_quantile(acc.data(), monotone);
+    }
     uint32_t sums[3][kW2Bins] = {}, counts[3][kW2Bins] = {};
     for (size_t i = 0; i < n; ++i)
         for (int ch = 0; ch < 3; ++ch) {
@@ -277,7 +476,7 @@ inline W2Curve w2_fit(const float* pre, const float* post, size_t n) {
             sums[ch][b] += static_cast<uint32_t>(std::clamp(post[i * 3 + ch], 0.0f, 1.0f) * kW2Fixed + 0.5f);
             ++counts[ch][b];
         }
-    return w2_curve(sums, counts);
+    return w2_curve(sums, counts, monotone);
 }
 
 // The curve at `v`: linear between the bins' centres (flat past the first and last).
@@ -464,6 +663,88 @@ inline std::string w2_crop_check_text(const W2CropCheck& c, double keptW, double
                          c.fullH,
                          c.pass ? "PASS (the game drew the cropped view the layer composes)"
                                 : "FAIL (the game's frustum isn't the located one: the picture would be placed off)");
+}
+
+// ---- The eyes' source: the game's own eye images, not the released swapchain images ----
+//
+// The core hands the atlas the swapchain images after xrReleaseSwapchainImage; a runtime may already share them with
+// its compositor (Varjo's read back black). The atlas reads each eye from the image OpenComposite copied into it.
+
+enum class W2EyeSource : uint8_t { Swapchain = 0, Direct = 1, Held = 2 };
+
+inline const char* w2_eye_source_name(W2EyeSource s) {
+    return s == W2EyeSource::Direct ? "direct" : s == W2EyeSource::Held ? "held copy" : "swapchain";
+}
+
+// One copy of an eye's final into a submitted image (SqvfrCopyCall's numbers).
+struct W2EyeCopy {
+    bool whole = true;     // CopyResource, or CopySubresourceRegion without a box: the source's whole subresource
+    uint32_t box[4] = {};  // else the source's box: left, top, right, bottom
+    uint32_t dstX = 0, dstY = 0;
+    uint32_t srcSub = 0, dstSub = 0;
+};
+
+// The submitted rectangle `rect` (x, y, width, height on the submitted image) as a box (left, top, right, bottom) on the
+// copy's source of `srcW` x `srcH`. False when any of it wasn't copied there (or another subresource was).
+inline bool w2_eye_copy_box(const W2EyeCopy& c, uint32_t srcW, uint32_t srcH, const int32_t (&rect)[4],
+                            uint32_t (&out)[4]) {
+    if (c.srcSub || c.dstSub || rect[0] < 0 || rect[1] < 0 || rect[2] <= 0 || rect[3] <= 0) return false;
+    uint32_t l = 0, t = 0, r = srcW, b = srcH;
+    if (!c.whole) {
+        l = c.box[0];
+        t = c.box[1];
+        r = c.box[2];
+        b = c.box[3];
+        if (r <= l || b <= t || r > srcW || b > srcH) return false;
+    }
+    const int64_t x0 = static_cast<int64_t>(rect[0]) - c.dstX, y0 = static_cast<int64_t>(rect[1]) - c.dstY;
+    if (x0 < 0 || y0 < 0 || x0 + rect[2] > static_cast<int64_t>(r - l) || y0 + rect[3] > static_cast<int64_t>(b - t))
+        return false;
+    out[0] = l + static_cast<uint32_t>(x0);
+    out[1] = t + static_cast<uint32_t>(y0);
+    out[2] = out[0] + static_cast<uint32_t>(rect[2]);
+    out[3] = out[1] + static_cast<uint32_t>(rect[3]);
+    return true;
+}
+
+// What is known about one submitted image at xrEndFrame.
+struct W2EyeSourceFacts {
+    uint32_t setting = 0;    // ac_w2_eye_source
+    bool copySeen = false;   // a copy of the game's eye final into this image since the last xrEndFrame
+    bool mapped = false;     // the submitted rectangle inside that copy (w2_eye_copy_box)
+    bool formatOk = false;   // the final single-sampled, in the submitted images' format family
+    bool rewritten = false;  // the final drawn, cleared or copied into after that copy
+    bool heldMode = false;   // the session reads held copies (ac_w2_eye_source 2, or a rewrite seen before)
+    bool heldReady = false;  // the held copy made at that copy
+};
+
+struct W2EyeSourceChoice {
+    W2EyeSource source = W2EyeSource::Swapchain;
+    const char* why = "";
+};
+
+// Where the atlas reads an eye: the game's final itself (direct: no GPU cost), a copy of it held at OpenComposite's
+// copy (the final can't be trusted at xrEndFrame), or the swapchain image when the source isn't known.
+inline W2EyeSourceChoice w2_eye_source(const W2EyeSourceFacts& f) {
+    if (f.setting == 1)
+        return {W2EyeSource::Swapchain, "ac_w2_eye_source 1: the swapchain images forced (the 0.9.25 read, an A/B)"};
+    if (!f.copySeen)
+        return {W2EyeSource::Swapchain, "no copy of the game's eye image into it seen since the last xrEndFrame"};
+    if (!f.mapped) return {W2EyeSource::Swapchain, "the submitted rectangle isn't inside OpenComposite's copy"};
+    if (!f.formatOk)
+        return {W2EyeSource::Swapchain,
+                "the game's eye image isn't single-sampled in the submitted images' format family"};
+    if (f.heldMode)
+        return f.heldReady
+                   ? W2EyeSourceChoice{W2EyeSource::Held, f.setting == 2 ? "ac_w2_eye_source 2: the held copy forced"
+                                                                         : "the game's eye image was written after "
+                                                                           "OpenComposite's copy in an earlier frame"}
+                   : W2EyeSourceChoice{W2EyeSource::Swapchain, "the held copy wasn't made at that copy"};
+    if (f.rewritten)
+        return {W2EyeSource::Swapchain,
+                "the game's eye image was written after OpenComposite's copy (a held copy from "
+                "the next frame on)"};
+    return {W2EyeSource::Direct, "the game's eye image intact since OpenComposite's copy"};
 }
 
 }  // namespace acmod

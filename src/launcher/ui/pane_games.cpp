@@ -46,10 +46,11 @@ bool installed(const games::GameInfo& game) {
 bool shown_by_default(const games::GameInfo& game) { return installed(game) || mod_game_approved(game); }
 
 // Sim-QVFR's own games come as mods (game_picker.h): one of them is there only while its mod is installed
-// (mods\<id>, SCS's for ATS and ETS2), whatever Steam has. A community mod's game: as before.
+// (mods\<id>, SCS's for ATS and ETS2), whatever Steam has. A community mod's game: while its mod is in the mods list
+// (mod_game_listed), so a removed mod's game leaves the rail at once (games.cpp keeps its GameInfo for the process).
 bool game_available(const games::GameInfo& game) {
     if (games::mod_game(&game))
-        return true;
+        return mod_game_listed(game);
     return game_has_installed_mod(games::wide_id(game), installed_own_mods());
 }
 
@@ -455,9 +456,35 @@ Card composer_card() {
     return c;
 }
 
-// Sim-QVFR's frame generation (LMU and ACE, layer/framegen.h), on the Picture tab (picture.cpp, after the upscaler's
-// cards): on (the next launch), Automatic or Fixed 2x and Automatic's two settings (live; the headset menu's Game page
-// has them too). The things that keep it off said, as the layer's FramegenBlock has them.
+// Assetto Corsa EVO's render path ([experiment] ace_multiview, read by its mod at the game's start): its focus views
+// drawn in the game's own stereo pass (the default) or by the classic replay of earlier versions.
+bool render_path_shown() {
+    return games::wide_id(games::launcher_game()) == L"ace";
+}
+
+Card render_path_card() {
+    Card c{Tab::Game, tr(L"Render path"), Applies::NextLaunch};
+    c.body = [](Body& b) {
+        b.toggle(kAceFourViews, tr(L"Four views in the game’s own pass"), app.s.aceFourViews,
+                 app.s.aceFourViews
+                     ? tr(L"On (the default): Assetto Corsa EVO draws the sharp focus views in the same pass as each eye, "
+                          L"with its own rain, spray and lighting.")
+                     : tr(L"Off: the classic replay of earlier versions, which draws the focus views again from a copy "
+                          L"of the game’s work."));
+        if (app.s.aceFourViews)
+            b.note(tr(L"Four views needs ACE’s DLSS at DLAA: in its other DLSS modes the focus view and frame "
+                      L"generation stop (the headset says so)."));
+        b.note(tr(L"Applies at the next start of the game. Turn it off to go back to the classic replay if something "
+                  L"looks wrong to you."));
+    };
+    c.reset = [](Settings& s) { s.aceFourViews = Settings{}.aceFourViews; };
+    return c;
+}
+
+// Sim-QVFR's frame generation (GameFeatures::frameGen: LMU, ACE, Assetto Corsa; layer/framegen.h), on the Picture tab
+// (picture.cpp, after the upscaler's cards): on (the next launch), Automatic or Fixed 2x and Automatic's two settings
+// (live; the headset menu's Game page has them too). The things that keep it off said, as the layer's FramegenBlock
+// has them.
 Card own_fg_card() {
     // No card tag: its switch applies at the next game start, Automatic and its sliders at once; each row says its own,
     // so the card never says "Changes now" over a row that says "Next game start".
@@ -488,20 +515,25 @@ Card own_fg_card() {
             b.slider({.id = kOwnFgHeadroom,
                       .label = tr(L"Headroom before full rate"),
                       .value = kFramegenAutoHeadroom.clamp(app.s.ownFgHeadroom),
+                      // Its worked example is in its ⓘ tip (help.cpp), so the line stays short.
                       .desc = tr(L"The margin before every frame is the game’s own again: its expected rate must clear "
-                                 L"Use 2x below by this much (55% with 10%: back at 61% of the refresh; 92% with 25%: "
-                                 L"back once it needs under 87% of a refresh). Less returns sooner but may fall back; "
-                                 L"more waits for a clearly lighter scene.")});
+                                 L"Use 2x below by this much. Less returns sooner but may fall back; more waits for a "
+                                 L"clearly lighter scene.")});
         }
         if (app.s.turbo)
             b.note(tr(L"Frame generation stays off while Turbo mode is on (the CPU card): one of them paces the game."));
         else if (lmu_game_shown())
             b.note(tr(L"Le Mans Ultimate on Sim-QVFR’s own composition (not native quad views). Don’t use another frame "
                       L"generation (VectorXR, the headset’s own) at the same time: it stays off when it finds one."));
-        else  // ACE: its D3D12 replay composition
-            b.note(tr(L"Assetto Corsa EVO on Sim-QVFR’s replay composition, with DLSS on in the game (its motion vectors "
-                      L"make the frames between). Don’t use another frame "
+        else if (games::wide_id(games::launcher_game()) == L"ace")  // ACE's DLSS vectors on either render path
+            b.note(tr(L"Assetto Corsa EVO with DLSS on in the game: at DLAA on Four views (the default), or in any DLSS "
+                      L"mode on the classic replay (its motion vectors make the frames between). Don’t use another frame "
                       L"generation (VectorXR, the headset’s own) at the same time: it stays off when it finds one."));
+        else if (games::wide_id(games::launcher_game()) == L"ac")  // its mod's vectors (camera, cars' learned motion)
+            b.note(
+                tr(L"Assetto Corsa with anti-aliasing (MSAA) on in the game. Other cars can smear for the first "
+                   L"seconds of a race, until Sim-QVFR has learned them. Don’t use another frame generation "
+                   L"(VectorXR, the headset’s own) at the same time: it stays off when it finds one."));
     };
     c.reset = [](Settings& s) {
         s.ownFg = Settings{}.ownFg;
@@ -652,11 +684,18 @@ bool external_start_card(Card& out) {
                      e.csp.installed ? 0 : 2, e.csp.installed ? tr(L"OK") : tr(L"Problem"));
             if (e.csp.installed) {
                 const bool sps = acmod::csp_single_pass(e.csp);
-                b.status(tr(L"Single-pass stereo off"),
-                         sps ? tr(L"It’s on: turn it off in Content Manager (Settings, Custom Shaders Patch, VR tweaks). "
-                                  L"With it on, Sim-QVFR stays off.")
-                             : tr(L"Off, as Sim-QVFR needs (Custom Shaders Patch’s VR tweaks)."),
-                         sps ? 2 : 0, sps ? tr(L"Problem") : tr(L"OK"));
+                if (!acmod::csp_sps_readable(e.csp))
+                    // A newer CSP keeps the switch where this card can't read it: ask, don't claim (issues 119, 133).
+                    b.status(tr(L"Single-pass stereo off"),
+                             tr(L"This Custom Shaders Patch version keeps the setting where Sim-QVFR can’t read it: make "
+                                L"sure it’s off in Content Manager (Settings, Custom Shaders Patch, VR tweaks)."),
+                             1, tr(L"Check"));
+                else
+                    b.status(tr(L"Single-pass stereo off"),
+                             sps ? tr(L"It’s on: turn it off in Content Manager (Settings, Custom Shaders Patch, VR tweaks). "
+                                      L"With it on, Sim-QVFR stays off.")
+                                 : tr(L"Off, as Sim-QVFR needs (Custom Shaders Patch’s VR tweaks)."),
+                             sps ? 2 : 0, sps ? tr(L"Problem") : tr(L"OK"));
             }
             const bool oc = e.openvr == OpenVrDll::OpenComposite;
             if (oc)
@@ -808,6 +847,11 @@ bool game_core_card(const std::string& id, Card& out) {
         if (!composer_game_shown())
             return false;
         out = composer_card();
+    }
+    else if (id == "render_path") {
+        if (!render_path_shown())
+            return false;
+        out = render_path_card();
     }
     else if (id == "diagnostics")
         out = diagnostics_card();

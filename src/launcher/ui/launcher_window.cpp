@@ -301,6 +301,7 @@ LRESULT CALLBACK window_proc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPar
         }
         break;
     case WM_RBUTTONDOWN: {  // a custom shape's point removed (right click on it in the preview)
+        app.keyboard = false;  // pointer use: no focus rings (:focus-visible)
         if (app.popup.open || app.sheet.open || app.dragging != kNone)
             return 0;
         const Hit* h = hit_at(dip(lParam, false), dip(lParam, true));
@@ -617,6 +618,9 @@ int run_window(HINSTANCE instance, int show) {
         // Per-game settings: a game without its own copy yet (the first start after the update, or a new game)
         // starts from the settings in use, so updating changes nothing until a game's settings are changed.
         seed_game_settings(app.ini);
+        // Assetto Corsa's DLSS and frame generation off once (never another game's); its lines go into the next
+        // launch's launch.txt (take_new_switches_lines).
+        reset_new_switches(app.ini);
         app.s = load_settings(app.ini);
         app.lastSaved = app.s;
         app.sessions = load_sessions(sessions_folder(app.ini));

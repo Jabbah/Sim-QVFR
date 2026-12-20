@@ -44,6 +44,8 @@ constexpr Spec kSpecs[] = {
     spec_of(MenuItem::ObjectDetail, I18N(L"Object detail"), kObjectDetail),
     spec_of(MenuItem::Sharpening, I18N(L"Sharpening"), kSharpenPercent),
     spec_of(MenuItem::TextureMatch, I18N(L"Periphery texture match"), kPeripheryTextureMatch),
+    spec_of(MenuItem::TextureDetailOn, I18N(L"Lower periphery texture detail"), kPeripheryDetailLower),
+    spec_of(MenuItem::TextureDetailMips, I18N(L"Periphery texture detail drop"), kPeripheryDetailMips),
     // The Colour page (color_grade.h): the switch, exposure in tenths of a stop, the rest in percent.
     spec_of(MenuItem::ColorOn, I18N(L"Colour correction"), kColorCorrection),
     spec_of(MenuItem::ColorExposure, I18N(L"Exposure"), kColorExposure),
@@ -106,6 +108,7 @@ constexpr Spec kSpecs[] = {
     {MenuItem::Clock24, I18N(L"24-hour clock"), 0, 1, 1},
     {MenuItem::OverlayStyle, I18N(L"Overlay style"), 0, 1, 1},
     {MenuItem::LookToShow, I18N(L"Look to show"), 0, 1, 1},
+    {MenuItem::RegulatorGauges, I18N(L"Regulator gauges"), 0, 1, 1},
     {MenuItem::LookToShowDim, I18N(L"Hidden opacity"), 0, kLookDimMax, kLookDimStep},  // percent
     {MenuItem::ClockLookToShow, I18N(L"Look to show"), 0, 1, 1},
     {MenuItem::ClockLookDim, I18N(L"Hidden opacity"), 0, kLookDimMax, kLookDimStep},
@@ -226,6 +229,7 @@ int* value_of(MenuValues& v, MenuItem item) {
     case MenuItem::ObjectDetail: return &v.objectDetail;
     case MenuItem::Sharpening: return &v.sharpen;
     case MenuItem::TextureMatch: return &v.textureMatch;
+    case MenuItem::TextureDetailMips: return &v.textureDetailMips;
     case MenuItem::ColorExposure: return &v.color.exposure;
     case MenuItem::ColorBrightness: return &v.color.brightness;
     case MenuItem::ColorContrast: return &v.color.contrast;
@@ -439,6 +443,8 @@ std::vector<MenuItem> menu_page_items(const SettingsMenu& menu) {
                  MenuItem::LookToShow});
             if (v.overlay.lookToShow)
                 add({MenuItem::LookToShowDim});
+            if (l.regulator)  // a game with a GPU regulator: its gauges beside the full card
+                add({MenuItem::RegulatorGauges});
         }
         add({MenuItem::HeadClock, MenuItem::Clock});
         if (v.clock.enabled) {
@@ -536,6 +542,11 @@ std::vector<MenuItem> menu_page_items(const SettingsMenu& menu) {
             items.push_back(MenuItem::Sharpening);
         if (l.textureMatch)
             items.push_back(MenuItem::TextureMatch);
+        if (l.textureDetail) {
+            items.push_back(MenuItem::TextureDetailOn);
+            if (v.textureDetailOn)
+                items.push_back(MenuItem::TextureDetailMips);
+        }
         if (l.optimize)
             items.push_back(MenuItem::Optimize);
         if (l.apiDlss)  // ACC's DLSS (four views; its API route): the focus views' mode and the two presets, live
@@ -559,6 +570,10 @@ std::vector<MenuItem> menu_page_items(const SettingsMenu& menu) {
                 add({MenuItem::DlssFocusMode, MenuItem::DlssFocusPreset, MenuItem::DlssEyePreset, MenuItem::DlssSharpening,
                      MenuItem::DlssLightGlow});
         }
+        if (l.serviceDlss)  // the upscaler service honours no light glow (one game's own tuning)
+            items.erase(std::remove(items.begin(), items.end(), MenuItem::DlssLightGlow), items.end());
+        if (l.noTextureSharpening)  // a mod that applies no mip bias (Assetto Corsa): the row would do nothing
+            items.erase(std::remove(items.begin(), items.end(), MenuItem::DlssSharpening), items.end());
         if (l.eyeOff)  // a game with it (LMU): the Vision card
             add({MenuItem::HeadVision, MenuItem::EyeOff});
     }
@@ -821,12 +836,16 @@ bool menu_key(SettingsMenu& menu, MenuKey key) {
         item == MenuItem::CarLightDetail || item == MenuItem::CarLightReflections ||
         item == MenuItem::CarLightHeadlights || item == MenuItem::CarLightGround || item == MenuItem::CarLightNightVision ||
         item == MenuItem::FocusCorridorShow || item == MenuItem::ShowcaseStock || item == MenuItem::AbTable ||
-        item == MenuItem::OverlayStyle || item == MenuItem::LookToShow || item == MenuItem::ClockLookToShow) {
+        item == MenuItem::TextureDetailOn ||
+        item == MenuItem::OverlayStyle || item == MenuItem::LookToShow || item == MenuItem::ClockLookToShow ||
+        item == MenuItem::RegulatorGauges) {
         bool& flag = item == MenuItem::Outline       ? menu.values.outline
                      : item == MenuItem::OverlayStyle ? menu.values.overlay.compact
                      : item == MenuItem::LookToShow  ? menu.values.overlay.lookToShow
+                     : item == MenuItem::RegulatorGauges ? menu.values.overlay.regulatorGauges
                      : item == MenuItem::ClockLookToShow ? menu.values.clock.lookToShow
                      : item == MenuItem::FocusCorridorShow ? menu.values.focusCorridorShow
+                     : item == MenuItem::TextureDetailOn ? menu.values.textureDetailOn
                      : item == MenuItem::ShowcaseStock ? menu.values.stock
                      : item == MenuItem::AbTable     ? menu.values.overlay.abTable
                      : item == MenuItem::ColorOn     ? menu.values.color.on
@@ -906,6 +925,8 @@ MenuValues read_menu_values(const wchar_t* ini) {
     v.objectDetail = ini_int(ini, kObjectDetail);
     v.sharpen = ini_int(ini, kSharpenPercent);
     v.textureMatch = ini_int(ini, kPeripheryTextureMatch);
+    v.textureDetailOn = ini_flag(ini, kPeripheryDetailLower);
+    v.textureDetailMips = ini_int(ini, kPeripheryDetailMips);
     v.color = read_color_grade(ini);
     v.carLight = read_car_lighting(ini);
     v.eyeOff = ini_int(ini, kEyeOff);
@@ -916,6 +937,11 @@ MenuValues read_menu_values(const wchar_t* ini) {
     v.dlss = read_dlss_settings(ini);
     v.nr = read_nr_settings(ini);
     return v;
+}
+
+bool write_texture_detail(const wchar_t* ini, const MenuValues& v) {
+    return write(ini, kPeripheryDetailLower, v.textureDetailOn ? 1 : 0) &&
+           write(ini, kPeripheryDetailMips, kPeripheryDetailMips.clamp(v.textureDetailMips));
 }
 
 bool write_menu_values(const wchar_t* ini, const MenuValues& v, bool objectDetail, bool focusQuads,
@@ -1037,6 +1063,13 @@ MenuFit menu_fit(const SettingsMenu& menu) {
     f.focusCapped = fit.focusCapped;
     f.densityX = f.focusWidth * 100 / v.width;
     f.densityY = f.focusHeight * 100 / v.height;
+    // The game draws the launch's periphery until its next start, whatever is asked (display only: what is saved and
+    // handed stays the asked value).
+    if (menu.launch.peripheryNextStart && !f.peripheryCapped &&
+        std::lround(v.periphery) != std::lround(menu.launch.outer)) {
+        f.periphery = menu.launch.outer;
+        f.peripheryCapped = f.peripheryHeld = true;
+    }
     return f;
 }
 
@@ -1209,7 +1242,9 @@ std::vector<std::wstring> menu_notes(const SettingsMenu& menu) {
     if (section == MenuItem::HeadDlss && menu.launch.ownDlss && fsr_runs(menu)) {
         if (menu.values.dlss.on && menu.values.dlss.textureSharpening != 0 && !menu.launch.sharpeningReady)
             notes.push_back(lang::tr(L"Texture sharpening was off at launch: it starts at the next launch"));
-        notes.push_back(lang::tr(L"Each change rebuilds FSR: a short stutter (not texture sharpening)"));
+        notes.push_back(lang::tr(menu.launch.noTextureSharpening  // (no such row to except)
+                                     ? I18N(L"Each change rebuilds FSR: a short stutter")
+                                     : I18N(L"Each change rebuilds FSR: a short stutter (not texture sharpening)")));
         return notes;
     }
     if (section == MenuItem::HeadDlss && menu.launch.ownDlss) {
@@ -1219,7 +1254,9 @@ std::vector<std::wstring> menu_notes(const SettingsMenu& menu) {
                                          : I18N(L"Periphery K: steadier; F is cheaper and suits eye tracking")));
         if (menu.values.dlss.on && menu.values.dlss.textureSharpening != 0 && !menu.launch.sharpeningReady)
             notes.push_back(lang::tr(L"Texture sharpening was off at launch: it starts at the next launch"));
-        notes.push_back(lang::tr(L"Each change rebuilds DLSS: a short stutter (not texture sharpening)"));
+        notes.push_back(lang::tr(menu.launch.noTextureSharpening
+                                     ? I18N(L"Each change rebuilds DLSS: a short stutter")
+                                     : I18N(L"Each change rebuilds DLSS: a short stutter (not texture sharpening)")));
         return notes;
     }
     if (section == MenuItem::HeadNr) {
@@ -1331,7 +1368,9 @@ std::vector<std::wstring> menu_notes(const SettingsMenu& menu) {
     const auto periphery = [&](double density) {
         return pixels(l, density * menu.values.crop_width() / 100, density * menu.values.crop_height() / 100);
     };
-    if (f.peripheryCapped && f.peripheryByRoom)
+    if (f.peripheryHeld) {
+        // (the Resolution section's note above says it applies at the next launch)
+    } else if (f.peripheryCapped && f.peripheryByRoom)
         notes.push_back(
             known ? lang::trf(L"Periphery needs {needed} px, the focus area leaves {left}: lower Focus density or "
                               L"size to make room",
@@ -1469,6 +1508,13 @@ std::vector<MenuLine> menu_lines(const SettingsMenu& menu, bool shown) {
                          L" m";
         else if (items[i] == MenuItem::FocusCorridorShow)
             line.value = on_off(v.focusCorridorShow);
+        else if (items[i] == MenuItem::TextureDetailOn)
+            line.value = on_off(v.textureDetailOn);
+        else if (items[i] == MenuItem::TextureDetailMips) {
+            wchar_t levels[16];
+            std::swprintf(levels, 16, L"%.2f", v.textureDetailMips / 100.0);
+            line.value = w.f(I18N(L"{levels} mip levels"), {{L"levels", levels}});
+        }
         else if (items[i] == MenuItem::FocusCorridorHeight)
             line.value = std::to_wstring(v.focusCorridorHeight / 10) + L"." + std::to_wstring(v.focusCorridorHeight % 10) +
                          L" m";
@@ -1507,6 +1553,10 @@ std::vector<MenuLine> menu_lines(const SettingsMenu& menu, bool shown) {
         }
         else if (items[i] == MenuItem::LookToShowDim)
             line.value = std::to_wstring(v.overlay.lookDim) + L"%";
+        else if (items[i] == MenuItem::RegulatorGauges)  // shown only in the full style
+            line.value = v.overlay.compact && v.overlay.regulatorGauges
+                             ? std::wstring(w.t(I18N(L"On (shows with the full style)")))
+                             : on_off(v.overlay.regulatorGauges);
         else if (items[i] == MenuItem::ClockLookDim)
             line.value = std::to_wstring(v.clock.lookDim) + L"%";
         else if (items[i] == MenuItem::Clock)
